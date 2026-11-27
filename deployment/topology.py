@@ -57,7 +57,8 @@ def plan_cluster(hosts, cluster_name, node_count, standby_of=None,
                  source_build=None, zodan_sql="", run_id="",
                  synchronous_mode="off", synchronous_node_count=1,
                  synchronous_mode_strict=False, pg_extensions=None,
-                 auto_repair_failover=False):
+                 auto_repair_failover=False,
+                 edge_sync="off", edge_sync_count=1):
     """Build the ClusterPlan. Returns (plan, warnings)."""
     if not hosts:
         raise TopologyError("no hosts available — check the inventory")
@@ -211,6 +212,8 @@ def plan_cluster(hosts, cluster_name, node_count, standby_of=None,
         synchronous_mode=patroni_sync_mode(synchronous_mode),
         synchronous_node_count=int(synchronous_node_count or 1),
         synchronous_mode_strict=bool(synchronous_mode_strict),
+        edge_sync=str(edge_sync or "off").strip().lower(),
+        edge_sync_count=int(edge_sync_count or 1),
         auto_repair_failover=bool(auto_repair_failover),
         etcd_endpoints=etcd_management.endpoints(etcd_members),
         extra_hba_cidrs=list(extra_hba_cidrs or []),
@@ -223,6 +226,7 @@ def plan_cluster(hosts, cluster_name, node_count, standby_of=None,
 
     _check_port_collisions(plan)
     warnings.extend(check_synchronous(plan))
+    warnings.extend(check_edge_sync(plan))
     return plan, warnings
 
 
@@ -254,6 +258,44 @@ def check_synchronous(plan):
             "synchronous_mode_strict is on: a scope whose standby is down "
             "refuses writes rather than falling back to asynchronous"
         )
+    return notes
+
+
+def check_edge_sync(plan):
+    """Report what turning on synchronous edge commit implies.
+
+    edge_sync and Patroni's own synchronous_mode cannot both drive
+    synchronous_standby_names, so when edge_sync is on the framework owns the
+    GUC and Patroni runs the scope asynchronously — which means the physical
+    standby is folded into the same quorum rather than managed by Patroni.
+    These are consequences to surface, not errors: an operator asked for RPO 0
+    across the mesh and should see what that costs.
+    """
+    if getattr(plan, "edge_sync", "off") != "on":
+        return []
+
+    notes = []
+    peers = len(plan.spock_nodes)
+    if peers < 2:
+        # Not an error here — plan_cluster can build a one-node cluster — but a
+        # single node has no peer to commit to, so edge-sync does nothing.
+        notes.append(
+            f"edge_sync is on but the cluster has {peers} Spock node(s); "
+            f"with no peer to commit to it has no effect until a second node "
+            f"is added"
+        )
+    if plan.synchronous_mode != "off":
+        notes.append(
+            "edge_sync owns synchronous_standby_names, so Patroni's "
+            f"synchronous_mode ({plan.synchronous_mode!r}) is disabled for "
+            "every Spock scope; a physical standby is folded into the edge "
+            "quorum instead of being managed by Patroni"
+        )
+    notes.append(
+        f"edge_sync quorum is ANY {plan.edge_sync_count}: a write blocks until "
+        f"{plan.edge_sync_count} of each scope's peers (and standby) confirm "
+        f"apply — a write cannot commit while that many are unreachable"
+    )
     return notes
 
 

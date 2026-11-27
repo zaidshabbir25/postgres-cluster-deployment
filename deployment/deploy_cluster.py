@@ -1041,6 +1041,11 @@ def deploy(options, confirm=None):
             if options.get("synchronous_mode_strict") is not None
             else defaults.get("synchronous_mode_strict", False)
         ),
+        edge_sync=options.get("edge_sync") or defaults.get("edge_sync", "off"),
+        edge_sync_count=int(
+            options.get("edge_sync_count")
+            or defaults.get("edge_sync_count", 1)
+        ),
         run_id=run_id,
     )
 

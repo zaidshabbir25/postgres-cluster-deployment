@@ -163,6 +163,8 @@ def cmd_deploy(args):
         "synchronous_mode": args.sync_mode,
         "synchronous_node_count": args.sync_count,
         "synchronous_mode_strict": args.sync_strict,
+        "edge_sync": getattr(args, "edge_sync", "off"),
+        "edge_sync_count": getattr(args, "edge_sync_count", 1),
         "auto_repair_failover": getattr(args, "auto_repair_failover", False),
     }
 
@@ -224,6 +226,8 @@ def _cmd_plan(args):
         synchronous_mode=args.sync_mode,
         synchronous_node_count=args.sync_count,
         synchronous_mode_strict=args.sync_strict,
+        edge_sync=getattr(args, "edge_sync", "off"),
+        edge_sync_count=getattr(args, "edge_sync_count", 1),
         pg_extensions=_extensions(args),
         auto_repair_failover=getattr(args, "auto_repair_failover", False),
     )
@@ -704,6 +708,14 @@ def build_parser():
     deploy.add_argument("--sync-strict", action="store_true",
                         help="block writes when no standby is available, "
                              "instead of falling back to asynchronous")
+    deploy.add_argument("--edge-sync", default="off", choices=("off", "on"),
+                        help="synchronous commit between Spock edge nodes "
+                             "(RPO 0 across the mesh). Owns "
+                             "synchronous_standby_names, so Patroni's "
+                             "--sync-mode is disabled on those scopes [off]")
+    deploy.add_argument("--edge-sync-count", type=int, default=1,
+                        help="edge-sync quorum: peers/standbys a commit waits "
+                             "for (ANY N) [1]")
     deploy.add_argument("--auto-repair-failover", action="store_true",
                         help="retarget a node's Spock peers from Patroni "
                              "itself when its standby is promoted, instead of "
@@ -760,6 +772,8 @@ def build_parser():
                              choices=("off", "on", "quorum", "async", "sync"))
     plan_parser.add_argument("--sync-count", type=int, default=1)
     plan_parser.add_argument("--sync-strict", action="store_true")
+    plan_parser.add_argument("--edge-sync", default="off", choices=("off", "on"))
+    plan_parser.add_argument("--edge-sync-count", type=int, default=1)
     plan_parser.add_argument("--auto-repair-failover", action="store_true")
     plan_parser.add_argument("--json", action="store_true")
     plan_parser.set_defaults(func=_cmd_plan)

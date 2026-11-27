@@ -422,6 +422,63 @@ def sync_settings(plan, node):
     return settings
 
 
+def edge_sync_enabled(plan, node):
+    """True when this Spock scope should commit synchronously to its peers.
+
+    Edge-sync is a cluster-wide choice (plan.edge_sync), but it only applies to
+    a Spock scope leader that actually has a peer to commit to: a standby reads
+    its config from the DCS, and a lone node has no peer.
+    """
+    if getattr(plan, "edge_sync", "off") != "on" or not node.is_spock:
+        return False
+    return any(peer.name != node.name for peer in plan.spock_nodes)
+
+
+def edge_sync_members(plan, node):
+    """The synchronous_standby_names members for one Spock scope, in order.
+
+    A commit on this node waits on the walsenders feeding its peers' apply
+    workers. That connection's application_name is the subscription where THIS
+    node is the provider — sub_<node>_<peer> (spock.gen_sub_name) — so those are
+    the names Postgres matches. Any physical standby of the scope is folded in
+    first, so one quorum covers both the local replica and the remote edges.
+    """
+    from aspects.spock_management import sub_name
+
+    members = list(node.standbys)
+    for peer in plan.spock_nodes:
+        if peer.name != node.name:
+            members.append(sub_name(node.name, peer.name))
+    return members
+
+
+def edge_sync_parameters(plan, node):
+    """postgresql.parameters edge-sync adds to a scope, or {} when it does not.
+
+    Returns synchronous_standby_names (an ANY quorum over the scope's standbys
+    and peers) and spock.synchronous_commit. The framework writes
+    synchronous_standby_names directly *because* Patroni is not managing it:
+    build_config must leave this scope's Patroni synchronous_mode off, or
+    Patroni would overwrite the value. The quorum count is clamped to the number
+    of members, so a cluster smaller than edge_sync_count still produces a
+    value Postgres accepts rather than one that can never be satisfied.
+    """
+    if not edge_sync_enabled(plan, node):
+        return {}
+    members = edge_sync_members(plan, node)
+    if not members:
+        return {}
+    count = max(1, min(int(getattr(plan, "edge_sync_count", 1) or 1),
+                       len(members)))
+    names = ", ".join(members)
+    return {
+        "synchronous_standby_names": f"ANY {count} ({names})",
+        # PGC_POSTMASTER: read at startup, so it must be in place before the
+        # server first starts. Set here, in the bootstrap parameters, it is.
+        "spock.synchronous_commit": "on",
+    }
+
+
 def config_path(node_name):
     return f"{CONFIG_DIR}/{node_name}.yml"
 
@@ -572,8 +629,16 @@ def build_config(plan, node):
             }
         # Synchronous replication is a property of the scope, so it belongs
         # beside the slots. Patroni computes synchronous_standby_names from it
-        # and rejects a hand-written one.
-        dcs.update(sync_settings(plan, node))
+        # and rejects a hand-written one — which is exactly why edge-sync and
+        # Patroni's synchronous_mode cannot both drive the GUC. When edge-sync
+        # is on for this scope, the framework owns synchronous_standby_names
+        # (written into the parameters above) and Patroni runs the scope
+        # asynchronously, folding any physical standby into the edge quorum.
+        edge_params = edge_sync_parameters(plan, node)
+        if edge_params:
+            parameters.update(edge_params)
+        else:
+            dcs.update(sync_settings(plan, node))
 
         config["bootstrap"] = {
             "dcs": dcs,

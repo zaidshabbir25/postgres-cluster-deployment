@@ -32,7 +32,8 @@ def minimal(**overrides):
 
 
 SHIPPED = ["2-node", "3-node", "2-node-ha", "2-node-extensions",
-           "3-node-extensions", "3-node-extensions-source", "local-sandbox"]
+           "3-node-extensions", "3-node-extensions-source", "local-sandbox",
+           "3-node-edge-sync"]
 
 
 def test_the_shipped_file_defines_the_shapes_it_documents():

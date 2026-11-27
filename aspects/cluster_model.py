@@ -144,6 +144,21 @@ class ClusterPlan:
     synchronous_mode: str = "off"
     synchronous_node_count: int = 1
     synchronous_mode_strict: bool = False
+
+    # Synchronous commit *between Spock edge nodes* (the "Edge Nodes — Sync"
+    # shape): a write waits for a peer's apply before committing, so RPO is 0
+    # across the multi-master mesh rather than only to a physical standby.
+    # "off" (the default) leaves the mesh asynchronous. "on" makes the
+    # framework own synchronous_standby_names for each Spock scope, folding the
+    # peers' apply connections (sub_<node>_<peer>) in beside any physical
+    # standby. It requires Patroni's own synchronous_mode to be off for those
+    # scopes, because Patroni rejects a hand-written synchronous_standby_names
+    # when it is managing one. edge_sync_count is the quorum: how many of the
+    # listed standbys/peers a commit waits for (ANY N). Added with defaults so
+    # state files written before edge-sync still load.
+    edge_sync: str = "off"
+    edge_sync_count: int = 1
+
     etcd_endpoints: List[str] = field(default_factory=list)
     extra_hba_cidrs: List[str] = field(default_factory=list)
 

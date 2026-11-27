@@ -55,6 +55,8 @@ FLAGS = (
     ("pg_extensions", "--pg-extensions"),
     ("synchronous_mode", "--sync-mode"),
     ("synchronous_node_count", "--sync-count"),
+    ("edge_sync", "--edge-sync"),
+    ("edge_sync_count", "--edge-sync-count"),
 )
 
 #: Repeatable flags: one occurrence per item.
@@ -84,7 +86,8 @@ GROUPS = (
                  "base_port", "base_restapi_port", "data_root", "hba_cidrs")),
     ("components", ()),          # its own shape; see _flatten_components
     ("availability", ("standby_of", "synchronous_mode",
-                      "synchronous_node_count", "synchronous_mode_strict")),
+                      "synchronous_node_count", "synchronous_mode_strict",
+                      "edge_sync", "edge_sync_count")),
 )
 
 GROUP_NAMES = tuple(name for name, _ in GROUPS)
@@ -100,6 +103,7 @@ COMPONENT_NONE = "none"
 VALID_MODES = ("packages", "source")
 VALID_CHANNELS = ("release", "staging", "daily")
 VALID_SYNC = ("off", "on", "quorum", "async", "sync")
+VALID_EDGE_SYNC = ("off", "on")
 
 
 def _known_keys():
@@ -296,6 +300,22 @@ def validate(name, definition):
         problems.append(f"synchronous_mode must be one of "
                         f"{', '.join(VALID_SYNC)}, not {sync!r}")
 
+    edge = str(definition.get("edge_sync", "off"))
+    if edge not in VALID_EDGE_SYNC:
+        problems.append(f"edge_sync must be one of "
+                        f"{', '.join(VALID_EDGE_SYNC)}, not {edge!r}")
+    elif edge == "on" and isinstance(count, int) and count < 2:
+        # edge_sync commits to a peer; a one-node cluster has none, so a
+        # topology that pairs edge_sync with a single node is a mistake worth
+        # catching when the shape is read, not a silent no-op at deploy time.
+        problems.append("edge_sync needs at least 2 Spock nodes; this topology "
+                        f"has node_count {count}")
+
+    edge_count = definition.get("edge_sync_count", 1)
+    if not isinstance(edge_count, int) or edge_count < 1:
+        problems.append(f"edge_sync_count must be a whole number of at least "
+                        f"1, not {edge_count!r}")
+
     # A source build has to fetch one exact tarball; a major alone is not
     # enough, and discovering that after the hosts are prepared is a waste.
     if mode == "source" and not definition.get("pg_version"):
@@ -368,12 +388,19 @@ def describe(name, definition):
     where = ("this machine only (localhost, no SSH)" if source == "localhost"
              else definition.get("inventory_file")
              or "the hosts in configuration/inventory.json")
+    edge_sync = str(definition.get("edge_sync", "off"))
+    if edge_sync == "on":
+        availability = (f"edge-sync (RPO 0 across peers, ANY "
+                        f"{definition.get('edge_sync_count', 1)})")
+    else:
+        availability = str(definition.get("synchronous_mode", "off"))
     lines = [
         f"{name}: {definition.get('description', '').strip()}",
         "",
         f"   Machines    : {where}",
         f"   Spock nodes : {definition.get('node_count', 2)}",
         f"   Standbys    : {', '.join(standbys) if standbys else 'none'}",
+        f"   Replication : {availability}",
         f"   PostgreSQL  : {definition.get('pg_major', '17')}"
         + (f" ({definition['pg_version']})" if definition.get("pg_version")
            else ""),
