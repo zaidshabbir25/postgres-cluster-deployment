@@ -107,6 +107,14 @@ def add(cluster_name, leader_name, host_name=None, db_password=None,
         plan, metadata = state.load(cluster_name, db_password=db_password)
         plan.db_password = state.resolve_password(plan, explicit=db_password)
 
+        if not plan.uses_patroni:
+            raise StandbyError(
+                f"cluster {cluster_name!r} was deployed without Patroni "
+                f"(--no-patroni): a standby is cloned, streamed to and "
+                f"promoted by Patroni, so none can be added. Redeploy with "
+                f"Patroni to use standbys."
+            )
+
         try:
             leader = plan.node(leader_name)
         except KeyError:

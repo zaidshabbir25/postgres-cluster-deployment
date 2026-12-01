@@ -20,6 +20,7 @@ from aspects import (
     etcd_management,
     package_management,
     patroni_management,
+    pg_instance,
     platform_detect,
     state,
 )
@@ -222,35 +223,43 @@ def remove(cluster_name, purge_packages=False, keep_state=False,
     # --- stop Patroni before touching the DCS -------------------------
     # Stopping members first means no surviving member tries to fail over into
     # a data directory that is being deleted.
-    log.step_start("Stop Patroni", f"{len(plan.nodes)} node(s)")
+    managed = plan.uses_patroni
+    log.step_start("Stop Patroni" if managed else "Stop PostgreSQL",
+                   f"{len(plan.nodes)} node(s)")
     for node in plan.nodes:
         executor = executors.get(node.host)
         if executor is None:
             continue
-        patroni_management.stop(executor, node.name)
-        actions.append(f"stopped patroni-{node.name}")
+        if managed:
+            patroni_management.stop(executor, node.name)
+            actions.append(f"stopped patroni-{node.name}")
+        else:
+            pg_instance.stop(executor, plan, node)
+            actions.append(f"stopped postgres on {node.name}")
     log.step_end("passed", f"{len(actions)} instance(s) stopped")
 
-    # --- remove scopes from the DCS -----------------------------------
-    log.step_start("Remove Patroni scopes", f"{len(plan.scopes())} scope(s)")
-    removed_scopes = []
-    for scope, members in plan.scopes().items():
-        leader = next((m for m in members if m.is_spock), members[0])
-        executor = executors.get(leader.host)
-        if executor is None:
-            continue
-        patroni_management.remove_scope(executor, leader, node_name=leader.name)
-        removed_scopes.append(scope)
-    log.step_end("passed", f"{len(removed_scopes)} scope(s) cleared")
+    if managed:
+        # --- remove scopes from the DCS -------------------------------
+        log.step_start("Remove Patroni scopes", f"{len(plan.scopes())} scope(s)")
+        removed_scopes = []
+        for scope, members in plan.scopes().items():
+            leader = next((m for m in members if m.is_spock), members[0])
+            executor = executors.get(leader.host)
+            if executor is None:
+                continue
+            patroni_management.remove_scope(executor, leader,
+                                            node_name=leader.name)
+            removed_scopes.append(scope)
+        log.step_end("passed", f"{len(removed_scopes)} scope(s) cleared")
 
-    # --- stop etcd and drop its state ---------------------------------
-    log.step_start("Stop etcd", f"{len(plan.etcd_hosts)} member(s)")
-    for host in plan.etcd_hosts:
-        executor = executors.get(host.name)
-        if executor is None:
-            continue
-        etcd_management.purge(executor, node=host.name)
-    log.step_end("passed", "etcd stopped and data removed")
+        # --- stop etcd and drop its state -----------------------------
+        log.step_start("Stop etcd", f"{len(plan.etcd_hosts)} member(s)")
+        for host in plan.etcd_hosts:
+            executor = executors.get(host.name)
+            if executor is None:
+                continue
+            etcd_management.purge(executor, node=host.name)
+        log.step_end("passed", "etcd stopped and data removed")
 
     # --- delete data directories and config ---------------------------
     log.step_start("Delete cluster data", f"under {plan.data_root}")

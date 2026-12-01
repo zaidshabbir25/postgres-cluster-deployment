@@ -224,7 +224,8 @@ def rebuild(cluster_name, ref, db_password=None, restart=True,
         # --- rolling restart --------------------------------------------
         if restart:
             log.step_start("Restart every node, one at a time",
-                           "patronictl restart, so the scope stays served")
+                           "patronictl restart, so the scope stays served"
+                           if plan.uses_patroni else "pg_ctl restart")
             not_back = []
             for node in plan.nodes:
                 executor = executor_for(node)

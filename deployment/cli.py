@@ -166,6 +166,7 @@ def cmd_deploy(args):
         "edge_sync": getattr(args, "edge_sync", "off"),
         "edge_sync_count": getattr(args, "edge_sync_count", 1),
         "auto_repair_failover": getattr(args, "auto_repair_failover", False),
+        "ha": "none" if getattr(args, "no_patroni", False) else "patroni",
     }
 
     if args.mode == "source":
@@ -230,6 +231,7 @@ def _cmd_plan(args):
         edge_sync_count=getattr(args, "edge_sync_count", 1),
         pg_extensions=_extensions(args),
         auto_repair_failover=getattr(args, "auto_repair_failover", False),
+        ha="none" if getattr(args, "no_patroni", False) else "patroni",
     )
 
     if getattr(args, "json", False):
@@ -316,6 +318,13 @@ def cmd_status(args):
 
 
 def _repair_failover(plan, node_name):
+    if not plan.uses_patroni:
+        print(
+            f"cluster '{plan.cluster_name}' was deployed without Patroni, so "
+            f"nothing can have failed over and there is nothing to repair.",
+            file=sys.stderr,
+        )
+        return EXIT_FAIL
     """Point peers at a Spock node's promoted standby.
 
     Patroni moves the leader inside a scope; Spock's peers keep the DSN they
@@ -716,6 +725,10 @@ def build_parser():
     deploy.add_argument("--edge-sync-count", type=int, default=1,
                         help="edge-sync quorum: peers/standbys a commit waits "
                              "for (ANY N) [1]")
+    deploy.add_argument("--no-patroni", action="store_true",
+                        help="run the nodes without Patroni or etcd: each is "
+                             "initialised and started with pg_ctl, so no "
+                             "standbys and no automatic failover")
     deploy.add_argument("--auto-repair-failover", action="store_true",
                         help="retarget a node's Spock peers from Patroni "
                              "itself when its standby is promoted, instead of "
@@ -775,6 +788,7 @@ def build_parser():
     plan_parser.add_argument("--edge-sync", default="off", choices=("off", "on"))
     plan_parser.add_argument("--edge-sync-count", type=int, default=1)
     plan_parser.add_argument("--auto-repair-failover", action="store_true")
+    plan_parser.add_argument("--no-patroni", action="store_true")
     plan_parser.add_argument("--json", action="store_true")
     plan_parser.set_defaults(func=_cmd_plan)
 

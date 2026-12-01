@@ -89,7 +89,7 @@ def line(output, prefix):
 
 
 def deployment_answers(hosts="1", method="1", nodes="2", pg_major="17",
-                       pg_version=None, standby="n", standby_list=None,
+                       pg_version=None, patroni="y", standby="n", standby_list=None,
                        sync="n", sync_count=None, sync_strict=None,
                        lolor="n", lolor_mode=None, lolor_ref=None,
                        snowflake="n", snowflake_mode=None, snowflake_ref=None,
@@ -105,18 +105,24 @@ def deployment_answers(hosts="1", method="1", nodes="2", pg_major="17",
     answers = [hosts, method, nodes, pg_major]
     if pg_version is not None:                  # a source build wants an exact one
         answers.append(pg_version)
-    answers.append(standby)
-    if standby_list is not None:
-        answers.append(standby_list)
-        answers.append(sync)                    # asked only when there is one
-        if sync == "y":
-            if sync_count is not None:          # asked only for several
-                answers.append(sync_count)
-            answers.append(sync_strict or "n")
+    answers.append(patroni)
+    if patroni == "y":
+        # Standbys are only offered on a Patroni cluster.
+        answers.append(standby)
+        if standby_list is not None:
+            answers.append(standby_list)
+            answers.append(sync)                # asked only when there is one
+            if sync == "y":
+                if sync_count is not None:      # asked only for several
+                    answers.append(sync_count)
+                answers.append(sync_strict or "n")
     # The general options come first: the channel an extension package is
     # fetched from is one of them.
     answers += [cluster, spock_major, channel_or_branch, db_name, db_user,
-                base_port, base_restapi, clean]
+                base_port]
+    if patroni == "y":
+        answers.append(base_restapi)            # no REST port without Patroni
+    answers.append(clean)
     # Then each add-on: one yes/no, and saying yes opens one or two more.
     for wanted, mode, ref in ((lolor, lolor_mode, lolor_ref),
                               (snowflake, snowflake_mode, snowflake_ref),
@@ -605,7 +611,7 @@ def test_the_general_options_are_asked_before_the_add_ons(script, inventory):
                                                   lolor_mode="packages"))
 
     assert code == 0
-    assert output.index("6) Anything else") < output.index("7) Any optional")
+    assert output.index("7) Anything else") < output.index("8) Any optional")
     assert "from the staging channel" in output
     deploy = line(output, "DEPLOY:")
     assert "--channel staging" in deploy
@@ -627,6 +633,64 @@ def test_a_flag_driven_run_leaves_the_question_to_the_deploy_command(script, inv
 
     assert code == 0
     assert "--yes" not in line(output, "DEPLOY:")
+
+
+# ---------------------------------------------------------------------------
+# Patroni or not
+# ---------------------------------------------------------------------------
+
+
+def test_patroni_is_the_default_and_adds_no_flag(script, inventory):
+    code, output = run(script, inventory, answers=deployment_answers())
+
+    assert code == 0
+    assert "--no-patroni" not in line(output, "DEPLOY:")
+
+
+def test_saying_no_to_patroni_skips_standbys_and_the_rest_port(script, inventory):
+    """One answer fewer in two places: the standby question is not asked, nor
+    the Patroni REST port, and the deploy command is told --no-patroni."""
+    code, output = run(script, inventory,
+                       answers=deployment_answers(patroni="n"))
+
+    assert code == 0
+    assert "5) Should Patroni manage the nodes?" in output
+    assert "not available without Patroni" in output
+    assert "Add standbys?" not in output
+    assert "Patroni REST port" not in output
+    deploy = line(output, "DEPLOY:")
+    assert "--no-patroni" in deploy
+    assert "--standby" not in deploy
+    assert "--base-restapi-port" not in deploy
+
+
+def test_no_patroni_is_a_flag_too(script, inventory):
+    code, output = run(script, inventory, "--nodes", "2", "--no-patroni")
+
+    assert code == 0
+    assert "--no-patroni" in line(output, "DEPLOY:")
+
+
+NO_HA = "pgedge|17.12|n1,n2|n1,n2|packages|60|main|none"
+
+
+def test_add_node_on_a_cluster_without_patroni_does_not_offer_a_standby(
+        script, inventory):
+    """The role question is skipped: there is only one kind of node to add."""
+    code, output = run(script, inventory, "--add-node", "n3", facts=NO_HA)
+
+    assert code == 0
+    assert "What should n3 be?" not in output
+    assert "without Patroni" in output
+    assert "--role leader" in line(output, "ADD:")
+
+
+def test_a_standby_is_refused_on_a_cluster_without_patroni(script, inventory):
+    code, output = run(script, inventory, "--add-node", "n1s1", "--role",
+                       "standby", "--leader", "n1", facts=NO_HA)
+
+    assert code != 0
+    assert "runs without Patroni" in output
 
 
 # ---------------------------------------------------------------------------

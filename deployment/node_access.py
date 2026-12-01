@@ -131,6 +131,21 @@ def list_nodes(cluster_name, db_password=None, probe=True):
             if probe:
                 try:
                     executor = executor_for(node)
+                    if not getattr(plan, "uses_patroni", True):
+                        # No REST API to ask: the server itself says whether
+                        # it takes writes.
+                        from aspects import pg_server_management
+                        answer = pg_server_management.scalar(
+                            executor, node.bin_dir, node.pg_port, plan.db_user,
+                            "SELECT pg_is_in_recovery();", node=node.name)
+                        entry["reachable"] = True
+                        entry["patroni_role"] = None
+                        entry["patroni_state"] = (
+                            "running" if answer is not None else "down")
+                        entry["accepting_writes"] = (
+                            None if answer is None
+                            else str(answer).strip().lower() not in ("t", "true"))
+                        continue
                     rest = patroni_management.rest_health(
                         executor, node, node_name=node.name
                     )

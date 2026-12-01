@@ -159,6 +159,15 @@ class ClusterPlan:
     edge_sync: str = "off"
     edge_sync_count: int = 1
 
+    # Who runs PostgreSQL on each node. "patroni" (the default, and what
+    # every state file written before this field existed means): each Spock
+    # node leads a Patroni scope, etcd holds the DCS, and standbys can be
+    # promoted. "none": the tool initialises each node itself and starts it
+    # with pg_ctl -- no etcd, no standbys, no automatic failover, and a node
+    # that dies stays down until `service start` is run. Spock is the same
+    # either way; only the layer under it changes.
+    ha: str = "patroni"
+
     etcd_endpoints: List[str] = field(default_factory=list)
     extra_hba_cidrs: List[str] = field(default_factory=list)
 
@@ -199,6 +208,11 @@ class ClusterPlan:
             if node.name == name:
                 return node
         raise KeyError(f"unknown node {name!r}")
+
+    @property
+    def uses_patroni(self):
+        """Patroni and etcd run the nodes (the default). False means pg_ctl."""
+        return (self.ha or "patroni").strip().lower() != "none"
 
     @property
     def spock_nodes(self):
@@ -276,9 +290,15 @@ class ClusterPlan:
             f"Hosts          : {len(self.hosts)}",
             f"Spock nodes    : {len(self.spock_nodes)}",
             f"Standby nodes  : {len(self.standby_nodes)}",
-            f"etcd           : {', '.join(self.etcd_endpoints) or 'not planned yet'}",
-            "",
         ]
+        if self.uses_patroni:
+            lines.append(
+                f"etcd           : {', '.join(self.etcd_endpoints) or 'not planned yet'}")
+        else:
+            lines.append(
+                "HA             : none — PostgreSQL started with pg_ctl, no "
+                "Patroni or etcd, no standbys, no automatic failover")
+        lines.append("")
         # Imported here, not at module scope: the model is a leaf that
         # everything else builds on, and this reaches back into the aspects
         # that know about packages, prefixes and version pins.
@@ -293,9 +313,12 @@ class ClusterPlan:
             " ".join("-" * width for width in widths),
         ]
         for node in self.nodes:
+            # Without Patroni there is no REST API and no scope to show.
+            api = node.restapi_port if self.uses_patroni else "-"
+            scope = node.scope if self.uses_patroni else "-"
             lines.append(
                 f"{node.name:<10} {node.role:<9} {node.host:<16} {node.address:<16} "
-                f"{node.pg_port:<7} {node.restapi_port:<6} {node.scope:<18} "
+                f"{node.pg_port:<7} {api:<6} {scope:<18} "
                 f"{node.leader or '-'}"
             )
         return lines

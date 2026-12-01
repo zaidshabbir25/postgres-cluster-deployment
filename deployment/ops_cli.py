@@ -624,9 +624,20 @@ def cmd_db(args):
 # ===========================================================================
 
 
+def _service_down(entry):
+    """A node whose supervisor is down, or, without Patroni, whose
+    postmaster is."""
+    active = entry["patroni"].get("active")
+    if active is None:
+        return not entry["postgres"].get("responding")
+    return not active
+
+
 def cmd_service(args):
     plan, _ = _load(args)
     action = args.service_action
+    component = (getattr(args, "component", None)
+                 or cluster_services.default_component(plan))
 
     def run(executor_for):
         svc = cluster_services
@@ -649,10 +660,14 @@ def cmd_service(args):
             else:
                 rows = []
                 for entry in entries:
+                    active = entry["patroni"].get("active")
                     rows.append({
                         "node": entry["node"],
                         "host": entry["host"],
-                        "patroni": "active" if entry["patroni"]["active"] else "DOWN",
+                        # None: no Patroni on this cluster, so neither word
+                        # would be true.
+                        "patroni": ("-" if active is None
+                                    else "active" if active else "DOWN"),
                         "enabled": entry["patroni"]["enabled"],
                         "pg_role": entry["postgres"]["role"] or "-",
                         "pg_state": entry["postgres"]["state"] or "-",
@@ -661,7 +676,7 @@ def cmd_service(args):
                     })
                 print(_table(rows, ["node", "host", "patroni", "enabled",
                                     "pg_role", "pg_state", "etcd"]))
-            down = [e["node"] for e in entries if not e["patroni"]["active"]]
+            down = [e["node"] for e in entries if _service_down(e)]
             return EXIT_FAIL if down else EXIT_OK
 
         try:
@@ -672,7 +687,7 @@ def cmd_service(args):
         executor = executor_for(node)
 
         if action == "logs":
-            print(svc.logs(executor, plan, node, component=args.component,
+            print(svc.logs(executor, plan, node, component=component,
                            lines=args.lines))
             return EXIT_OK
 
@@ -707,9 +722,9 @@ def cmd_service(args):
         extra = {}
         if action in ("restart", "reload"):
             extra["preserve"] = not getattr(args, "discard_local_settings", False)
-        ok, message = handler(executor, plan, node, component=args.component,
+        ok, message = handler(executor, plan, node, component=component,
                               **extra)
-        print(f"{'OK' if ok else 'FAILED'} {node.name}/{args.component}: {message}")
+        print(f"{'OK' if ok else 'FAILED'} {node.name}/{component}: {message}")
         return EXIT_OK if ok else EXIT_FAIL
 
     return _with_pool(plan, run)
@@ -804,6 +819,12 @@ def cmd_auto_repair(args):
     no leader moves.
     """
     plan, _ = _load(args)
+
+    if not plan.uses_patroni:
+        print(f"cluster '{plan.cluster_name}' runs without Patroni: nothing "
+              f"fails over, so there is no automatic repair to turn on or off",
+              file=sys.stderr)
+        return EXIT_FAIL
 
     if args.on is None:
         state_word = "on" if plan.auto_repair_failover else "off"
@@ -1390,9 +1411,11 @@ def _register_service(subparsers, add_common):
         parser.add_argument("--node", help="node to act on")
         parser.add_argument("--json", action="store_true")
         if with_component:
-            parser.add_argument("--component", default="patroni",
+            parser.add_argument("--component", default=None,
                                 choices=cluster_services.COMPONENTS,
-                                help="patroni | postgres | etcd [patroni]")
+                                help="patroni | postgres | etcd [patroni, or "
+                                     "postgres on a cluster deployed without "
+                                     "Patroni]")
         parser.set_defaults(func=cmd_service)
         return parser
 

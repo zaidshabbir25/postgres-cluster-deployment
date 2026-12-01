@@ -155,6 +155,10 @@ def collect_host(executor, host):
 
 def collect_etcd(pool, plan):
     """etcd cluster health, asked of the first member we can reach."""
+    if not getattr(plan, "uses_patroni", True):
+        # Nothing to ask: the cluster has no DCS, and that is not a problem.
+        return {"status": "ok", "deployed": False,
+                "note": "not deployed — the cluster runs without Patroni"}
     members = plan.etcd_hosts
     if not members:
         return {"status": "unknown", "note": "no etcd members recorded in the plan",
@@ -207,9 +211,16 @@ def collect_node(executor, plan, node):
         timeout=6, interval=3, node=node.name,
     )
     entry["postgres_reachable"] = ready
+    managed = getattr(plan, "uses_patroni", True)
+    entry["managed_by"] = "patroni" if managed else "pg_ctl"
     if not ready:
         entry["status"] = "down"
         entry["problems"].append(f"PostgreSQL not accepting connections: {detail}")
+        if not managed:
+            entry["problems"].append(
+                "nothing restarts it without Patroni: "
+                f"./pg_cluster_ctl.sh service start --node {node.name}")
+            return entry
         # Patroni may still be able to explain why.
         rest = patroni_management.rest_health(executor, node, node_name=node.name)
         if rest:
@@ -225,15 +236,16 @@ def collect_node(executor, plan, node):
     entry["in_recovery"] = in_recovery
     entry["accepting_writes"] = not in_recovery
 
-    rest = patroni_management.rest_health(executor, node, node_name=node.name)
-    if rest:
-        entry["patroni_role"] = rest.get("role")
-        entry["patroni_state"] = rest.get("state")
-        entry["timeline"] = rest.get("timeline")
-        replication = rest.get("replication") or []
-        entry["patroni_replication"] = replication
-    else:
-        entry["problems"].append("Patroni REST API did not respond")
+    if managed:
+        rest = patroni_management.rest_health(executor, node, node_name=node.name)
+        if rest:
+            entry["patroni_role"] = rest.get("role")
+            entry["patroni_state"] = rest.get("state")
+            entry["timeline"] = rest.get("timeline")
+            replication = rest.get("replication") or []
+            entry["patroni_replication"] = replication
+        else:
+            entry["problems"].append("Patroni REST API did not respond")
 
     entry["slots"] = spock_management.replication_slots(executor, plan, node)
     entry["streaming"] = spock_management.streaming_peers(executor, plan, node)
@@ -267,13 +279,14 @@ def collect_node(executor, plan, node):
         if in_recovery:
             entry["problems"].append(
                 "a Spock node is in recovery — Patroni has failed over and this "
-                "node cannot accept writes"
+                "node cannot accept writes" if managed else
+                "a Spock node is in recovery and cannot accept writes"
             )
 
         # A Spock node whose scope leader has moved is serving from a different
         # address than its peers hold, so their subscriptions are stale.
         role = (entry["patroni_role"] or "").lower()
-        if role and role not in ("leader", "master", "primary"):
+        if managed and role and role not in ("leader", "master", "primary"):
             entry["problems"].append(
                 f"Patroni reports this Spock node as {entry['patroni_role']!r}; "
                 f"peers may need retargeting to the promoted standby "
@@ -300,6 +313,8 @@ def collect_node(executor, plan, node):
 def collect_scopes(pool, plan):
     """Patroni's own view, one entry per scope."""
     scopes = {}
+    if not getattr(plan, "uses_patroni", True):
+        return scopes
     for scope, members in plan.scopes().items():
         leader_node = next((m for m in members if m.is_spock), members[0])
         entry = {
@@ -437,9 +452,13 @@ def text_report(snap):
             f"{writes:<7} {subs:<7} {node['status']}"
         )
 
-    lines += ["", f"etcd: {snap['etcd'].get('status')} "
-                  f"({snap['etcd'].get('healthy_count', '?')}/"
-                  f"{snap['etcd'].get('member_count', '?')} healthy)"]
+    if snap["etcd"].get("deployed") is False:
+        lines += ["", "Patroni/etcd: not deployed — nodes run under pg_ctl, "
+                      "no automatic failover"]
+    else:
+        lines += ["", f"etcd: {snap['etcd'].get('status')} "
+                      f"({snap['etcd'].get('healthy_count', '?')}/"
+                      f"{snap['etcd'].get('member_count', '?')} healthy)"]
 
     if snap["problems"]:
         lines += ["", f"Problems ({len(snap['problems'])}):"]

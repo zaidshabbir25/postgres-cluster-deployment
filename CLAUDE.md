@@ -45,6 +45,17 @@ This is the mental model everything else depends on.
 So `n1` and `n2` hold different data; `n1` and `n1s1` hold the same data. Code
 that treats "node" as one concept is usually wrong — check `node.is_spock`.
 
+**Patroni is optional.** `ClusterPlan.ha` is `"patroni"` (the default, and
+what every older state file means) or `"none"` (`--no-patroni`, or answering
+no to the deploy script's question 5). Without it `aspects/pg_instance.py`
+does what Patroni's bootstrap would have: initdb with the same GUCs
+(`patroni_management.server_parameters`), pg_hba from the plan, and pg_ctl.
+There is no etcd, no standby (`plan_cluster` refuses `--standby`), no
+switchover, nothing restarts a node that stops, and the `failover` suite
+declines. Branch on `plan.uses_patroni`, never on the presence of a unit:
+`cluster_services`, `health`, `db_operations`, add/remove-node and cleanup
+all do. Spock on top is identical either way.
+
 ### `aspects/` knows how, `deployment/` decides what
 
 Nothing in `aspects/` imports from `deployment/`. Every `aspects` function

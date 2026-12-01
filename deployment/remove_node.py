@@ -31,6 +31,7 @@ from aspects import (
     auth_setup,
     health,
     patroni_management,
+    pg_instance,
     source_build,
     spock_management,
     spock_operations,
@@ -337,10 +338,14 @@ def _remove_spock_node(plan, node, executors, log, warnings, wipe_data,
 
     # --- 4. stop the node and its standbys ----------------------------
     log.step_start("Stop the node",
-                   f"Patroni on {node.name}"
+                   ("Patroni on " if plan.uses_patroni else "PostgreSQL on ")
+                   + node.name
                    + (f" and {', '.join(s.name for s in standbys)}"
                       if standbys else ""))
-    if node_reachable:
+    if node_reachable and not plan.uses_patroni:
+        pg_instance.stop(node_executor, plan, node)
+        log.step_end("passed", f"PostgreSQL stopped on {node.name}")
+    elif node_reachable:
         for member in standbys + [node]:
             member_executor = _executor_for(plan, member.host, executors, log)
             patroni_management.stop(member_executor, member.name)
@@ -352,7 +357,11 @@ def _remove_spock_node(plan, node, executors, log, warnings, wipe_data,
         log.step_end("skipped", "node unreachable")
 
     # --- 5. optionally wipe data --------------------------------------
-    if wipe_data and node_reachable:
+    if wipe_data and node_reachable and not plan.uses_patroni:
+        log.step_start("Delete the node's data", node.data_dir)
+        pg_instance.remove_instance(node_executor, plan, node)
+        log.step_end("passed", "data directory and pgpass removed")
+    elif wipe_data and node_reachable:
         log.step_start("Delete the node's data", node.data_dir)
         for member in standbys + [node]:
             member_executor = _executor_for(plan, member.host, executors, log)
@@ -640,6 +649,12 @@ def _narrow_survivors(plan, executors, log, warnings):
     problems = []
     for survivor in plan.nodes:
         survivor_executor = _executor_for(plan, survivor.host, executors, log)
+        if not plan.uses_patroni:
+            pg_instance.write_hba(survivor_executor, plan, survivor)
+            ok, output = pg_instance.reload(survivor_executor, plan, survivor)
+            if not ok:
+                problems.append(f"{survivor.name}: {output[:200]}")
+            continue
         patroni_management.write_config(survivor_executor, plan, survivor,
                                         run_logger=log)
         binary = patroni_management.patronictl_binary(survivor_executor,

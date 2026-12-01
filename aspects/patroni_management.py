@@ -483,6 +483,31 @@ def config_path(node_name):
     return f"{CONFIG_DIR}/{node_name}.yml"
 
 
+def server_parameters(plan):
+    """The GUCs every Spock node starts with, whoever runs the server.
+
+    Patroni puts them in the scope's DCS; a cluster without Patroni
+    (pg_instance) appends them to postgresql.conf. Either way they must be
+    in place before the first start: logging_collector and
+    shared_preload_libraries are read at startup, and a node that comes up
+    without them needs a restart to pick them up.
+    """
+    parameters = pg_server_management.spock_guc_parameters(
+        plan.pg_version or plan.pg_major, spock_major=plan.spock_major
+    )
+    parameters.update(logging_parameters(plan.log_parameters))
+    # An extension that refuses to be loaded on demand has to be named
+    # here, before the server first starts.
+    extra = pg_extensions.preload_libraries(plan.pg_extensions)
+    if extra:
+        libraries = [parameters.get("shared_preload_libraries", "")]
+        libraries += [name for name in extra
+                      if name not in libraries[0].split(",")]
+        parameters["shared_preload_libraries"] = ",".join(
+            part for part in libraries if part)
+    return parameters
+
+
 def unit_name(node_name):
     return f"patroni-{node_name}"
 
@@ -582,23 +607,7 @@ def build_config(plan, node):
     }
 
     if is_leader:
-        parameters = pg_server_management.spock_guc_parameters(
-            plan.pg_version or plan.pg_major, spock_major=plan.spock_major
-        )
-        # Set here rather than after the fact: logging_collector is read at
-        # startup, so a node that bootstraps without it needs a restart to
-        # begin writing files at all.
-        parameters.update(logging_parameters(plan.log_parameters))
-        # An extension that refuses to be loaded on demand has to be named
-        # here, before the server first starts: shared_preload_libraries is
-        # read at startup, and adding it afterwards costs a restart.
-        extra = pg_extensions.preload_libraries(plan.pg_extensions)
-        if extra:
-            libraries = [parameters.get("shared_preload_libraries", "")]
-            libraries += [name for name in extra
-                          if name not in libraries[0].split(",")]
-            parameters["shared_preload_libraries"] = ",".join(
-                part for part in libraries if part)
+        parameters = server_parameters(plan)
         # Patroni renders postgresql.conf itself, so these belong in the DCS
         # parameters block rather than being appended to a file it will rewrite.
         dcs = {

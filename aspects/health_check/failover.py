@@ -108,6 +108,11 @@ class FailoverSuite(Suite):
     # --- 1. can it run here ---------------------------------------------
     def missing_requirements(self, executor, plan, node):
         missing = super().missing_requirements(executor, plan, node)
+        if not getattr(plan, "uses_patroni", True):
+            # Nothing promotes anything here, so the whole suite is moot.
+            missing.append("Patroni: this cluster was deployed without it "
+                           "(--no-patroni), so there is no failover to test")
+            return missing
         found, _ = executor.try_run(
             f"test -x {shlex.quote(node.bin_dir)}/psql", node=node.name)
         if not found:

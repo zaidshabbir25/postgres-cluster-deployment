@@ -55,6 +55,12 @@ because `n2` is a peer holding different data, not a copy.
 Every Spock node is its own scope, so a failover is always contained: it changes
 which machine serves `n1`, never which data `n1` holds.
 
+The Patroni layer is optional. Answer no to the deploy script's question
+about it, or pass `--no-patroni`, and every node is a plain PostgreSQL server
+that the tool initialises and starts with `pg_ctl`: the same Spock mesh on
+top, with no etcd underneath, no standbys, no switchover, and nothing that
+restarts a node which stops. See [Without Patroni](#without-patroni).
+
 ### Placement
 
 One Spock node per host. If you ask for more nodes than you have hosts, the
@@ -491,6 +497,7 @@ wide CIDR, so the rule set stays as narrow as the cluster is.
 ```bash
 ./pg_deploy_cluster.sh                                    # interactive
 ./pg_deploy_cluster.sh --nodes 3 --pg-major 17 --standby n1,n2
+./pg_deploy_cluster.sh --nodes 3 --no-patroni                  # Spock mesh, no HA layer
 ./pg_deploy_cluster.sh --mode source --pg-version 17.11
 ./pg_deploy_cluster.sh --clean --nodes 2                  # wipe a previous run first
 ./pg_deploy_cluster.sh --dry-run --nodes 4                # plan only
@@ -631,6 +638,50 @@ Three things worth knowing:
 
 `quorum` (Patroni's quorum-based commit, where any N of the standbys may
 confirm) is accepted wherever `sync` is.
+
+## Without Patroni
+
+Patroni and etcd are there to keep each node up and to promote a standby. A
+test mesh, or a cluster whose nodes are already supervised some other way,
+may not want them. The deploy script asks (question 5, *Should Patroni manage
+the nodes?*, default yes); the flag is `--no-patroni`.
+
+```bash
+./pg_deploy_cluster.sh --nodes 3 --no-patroni
+```
+
+What changes:
+
+- **Each node is initialised and started by the tool**: `initdb` with the
+  same settings Patroni would have put in the DCS (Spock's GUCs, logging,
+  preload libraries, edge-sync if asked for), `pg_hba.conf` built from the
+  plan, the superuser password set at `initdb` time, then `pg_ctl start`.
+  `postgresql.conf` lives in the data directory and is the node's own; the
+  tool never rewrites it, so `ALTER SYSTEM` and hand edits persist.
+- **No etcd, no Patroni packages**, no REST ports in use, no scopes. The
+  plan's `ha` field records `none`, and the component table has no Patroni
+  or etcd row.
+- **No standbys.** `--standby` is refused at plan time and
+  `--add-node --role standby` afterwards: a standby is cloned, streamed to
+  and promoted by Patroni. The `failover` health check declines, and
+  `service switchover`, `service reinit`, `--repair-failover` and
+  `auto-repair` say why.
+- **Nothing restarts a node that stops.** There is no systemd unit; after a
+  reboot or a crash, `./pg_cluster_ctl.sh service start --node n1` brings it
+  back, and `pg_cluster_status.sh` says so when it finds one down.
+- **`service` acts on PostgreSQL by default** (`--component postgres` is
+  implied; `patroni` and `etcd` are refused with a message). `start`, `stop`,
+  `restart`, `reload` and `logs` go through `pg_ctl`; `enable` and `disable`
+  have nothing to act on. `db guc-set` writes with `ALTER SYSTEM` and
+  `guc-reset` with `ALTER SYSTEM RESET`.
+- **Growing and shrinking work the same way**: `--add-node` initialises and
+  starts the newcomer and widens `pg_hba` on the others with a reload;
+  `--remove-node` stops it and, with `--wipe-data`, removes its directory.
+  `--cleanup` stops the servers instead of Patroni.
+
+Everything about Spock is unchanged: cross-wiring, DDL replication, the
+`spock`, `lolor`, `snowflake` and `ace` health checks, `diff`, `app`, and the
+deep-test skills other than `failover-deep-test`.
 
 ### When zodan reports less than 100%
 

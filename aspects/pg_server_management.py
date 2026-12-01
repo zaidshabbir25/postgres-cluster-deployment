@@ -350,8 +350,13 @@ def wait_for_ready(executor, bin_dir, port, user, timeout=180, interval=3,
 
 
 def init_cluster(executor, bin_dir, data_dir, pg_user, guc_parameters=None,
-                 encoding=DEFAULT_ENCODING, node=None):
-    """initdb a cluster and append GUCs to postgresql.conf."""
+                 encoding=DEFAULT_ENCODING, node=None, password=None):
+    """initdb a cluster and append GUCs to postgresql.conf.
+
+    With `password`, the superuser gets it at initdb time (--pwfile), so the
+    first TCP connection with scram already works and nothing has to reach
+    the server over a trusted socket to set it afterwards.
+    """
     executor.run(f"rm -rf {shlex.quote(data_dir)}", node=node)
     executor.run(f"mkdir -p {shlex.quote(data_dir)}", node=node)
     executor.run(f"chown {pg_user}:{pg_user} {shlex.quote(data_dir)}", node=node)
@@ -362,7 +367,18 @@ def init_cluster(executor, bin_dir, data_dir, pg_user, guc_parameters=None,
         # --no-locale keeps the C collation while still pinning the encoding;
         # a non-C locale whose codeset disagrees with --encoding is rejected.
         cmd += f" --encoding={encoding} --no-locale"
-    executor.run(cmd, user=pg_user, node=node, message=f"initdb {data_dir}")
+    pwfile = ""
+    if password:
+        # Beside the data directory, not in it: initdb insists on an empty one.
+        pwfile = f"{data_dir.rstrip('/')}.pwfile"
+        executor.write_file(pwfile, password + "\n", owner=pg_user, mode="600",
+                            node=node)
+        cmd += f" --pwfile={shlex.quote(pwfile)} --auth-host=scram-sha-256"
+    try:
+        executor.run(cmd, user=pg_user, node=node, message=f"initdb {data_dir}")
+    finally:
+        if pwfile:
+            executor.try_run(f"rm -f {shlex.quote(pwfile)}", node=node)
 
     if guc_parameters:
         lines = ["", "# --- pg-cluster-deployment managed parameters ---"]
