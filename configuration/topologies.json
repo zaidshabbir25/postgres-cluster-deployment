@@ -297,6 +297,49 @@
         "synchronous_node_count": 1,
         "synchronous_mode_strict": false
       }
+    },
+
+    "3-node-edge-sync": {
+      "description": "Three Spock peers that commit synchronously to each other: a write is not acknowledged until a peer has applied it, so RPO is 0 across the mesh (the 'Edge Nodes — Sync' shape). The framework owns synchronous_standby_names for each scope, folding in any standby, so Patroni's own synchronous_mode is left off. A write blocks while edge_sync_count peers are unreachable, which is the cost of RPO 0.",
+
+      "hosts": {
+        "host_source": "inventory"
+      },
+
+      "install": {
+        "deploy_mode": "packages",
+        "repo_channel": "release",
+        "pg_major": "17",
+        "pg_version": "",
+        "spock_major": "50",
+        "spock_branch": ""
+      },
+
+      "cluster": {
+        "node_count": 3,
+        "cluster_name": "pgedge",
+        "db_name": "postgres",
+        "db_user": "postgres",
+        "base_port": 5432,
+        "base_restapi_port": 8008,
+        "data_root": "/var/lib/pgedge",
+        "hba_cidrs": []
+      },
+
+      "components": {
+        "lolor": { "install": "none" },
+        "snowflake": { "install": "none" },
+        "ace": { "install": "none" }
+      },
+
+      "availability": {
+        "standby_of": [],
+        "synchronous_mode": "off",
+        "synchronous_node_count": 1,
+        "synchronous_mode_strict": false,
+        "edge_sync": "on",
+        "edge_sync_count": 1
+      }
     }
   },
 
@@ -343,7 +386,9 @@
       "standby_of": "Spock nodes that get a Patroni standby, as names: [\"n1\", \"n2\"]. A standby is a physical replica of that node alone, which Patroni can promote. It never holds a peer's data, so it protects a node against its own failure and nothing else.",
       "synchronous_mode": "off | on | quorum, per scope. 'off' is asynchronous: a commit returns before the standby has it. Only meaningful where standby_of gives that scope a standby to wait for.",
       "synchronous_node_count": "With synchronous_mode on or quorum, how many standbys must confirm a commit.",
-      "synchronous_mode_strict": "Block writes when no standby is available rather than silently falling back to asynchronous."
+      "synchronous_mode_strict": "Block writes when no standby is available rather than silently falling back to asynchronous.",
+      "edge_sync": "off | on. 'on' makes every Spock node commit synchronously to its peers (RPO 0 across the multi-master mesh), not just to a physical standby. The framework then owns synchronous_standby_names, folding the peers' apply connections (sub_<node>_<peer>) and any standby into one quorum, which is why Patroni's synchronous_mode is left off on those scopes. Needs at least 2 nodes.",
+      "edge_sync_count": "With edge_sync on, how many of a scope's peers (and standby) a commit waits for: ANY N. 1 is the cheapest durability; a write blocks while that many are unreachable. Clamped to the number that exist."
     }
   }
 }

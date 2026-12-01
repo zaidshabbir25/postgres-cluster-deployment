@@ -154,6 +154,10 @@ def guc_set(executor, plan, node, guc_name, guc_value, through_patroni=True):
     Returns (ok, message, needs_restart).
     """
     needs_restart = guc_name.lower() in RESTART_ONLY
+    managed = getattr(plan, "uses_patroni", True)
+    if not managed:
+        # No DCS to write to: ALTER SYSTEM is the persistent path here.
+        through_patroni = False
 
     if through_patroni:
         binary = patroni_management.patronictl_binary(executor, node=node.name)
@@ -186,6 +190,13 @@ def guc_set(executor, plan, node, guc_name, guc_value, through_patroni=True):
         "SELECT pg_reload_conf();", dbname=plan.db_name, node=node.name,
         check=False,
     )
+    if not managed:
+        message = (f"{guc_name}={guc_value} set via ALTER SYSTEM on "
+                   f"{node.name}; it persists across restarts")
+        if needs_restart:
+            message += (". A restart is required: service restart --node "
+                        f"{node.name}")
+        return True, message, needs_restart
     return True, (
         f"{guc_name}={guc_value} set via ALTER SYSTEM on {node.name} only. "
         f"Patroni may revert this at its next reload — prefer the default "
@@ -195,6 +206,18 @@ def guc_set(executor, plan, node, guc_name, guc_value, through_patroni=True):
 
 def guc_reset(executor, plan, node, guc_name):
     """Remove a GUC override from the DCS, restoring the inherited value."""
+    if not getattr(plan, "uses_patroni", True):
+        code, output = pg.psql(
+            executor, node.bin_dir, node.pg_port, plan.db_user,
+            f"ALTER SYSTEM RESET {guc_name};", dbname=plan.db_name,
+            node=node.name, check=False,
+        )
+        if code != 0:
+            return False, output.strip()
+        pg.psql(executor, node.bin_dir, node.pg_port, plan.db_user,
+                "SELECT pg_reload_conf();", dbname=plan.db_name,
+                node=node.name, check=False)
+        return True, f"{guc_name} reset on {node.name} (ALTER SYSTEM RESET)"
     binary = patroni_management.patronictl_binary(executor, node=node.name)
     ok, output = executor.try_run(
         f"{binary} -c {node.config_file} edit-config {node.scope} --force "

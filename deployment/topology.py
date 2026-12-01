@@ -28,6 +28,10 @@ class TopologyError(ValueError):
     pass
 
 
+#: Who runs PostgreSQL on the nodes: Patroni with etcd, or nothing but pg_ctl.
+HA_MODES = ("patroni", "none")
+
+
 def node_names(count):
     """n1, n2, ... — the naming the zodan procedures and Patroni scopes use."""
     return [f"n{index}" for index in range(1, count + 1)]
@@ -57,17 +61,32 @@ def plan_cluster(hosts, cluster_name, node_count, standby_of=None,
                  source_build=None, zodan_sql="", run_id="",
                  synchronous_mode="off", synchronous_node_count=1,
                  synchronous_mode_strict=False, pg_extensions=None,
-                 auto_repair_failover=False):
+                 auto_repair_failover=False,
+                 edge_sync="off", edge_sync_count=1, ha="patroni"):
     """Build the ClusterPlan. Returns (plan, warnings)."""
     if not hosts:
         raise TopologyError("no hosts available — check the inventory")
     if node_count < 1:
         raise TopologyError(f"node count must be at least 1, got {node_count}")
+    ha = (ha or "patroni").strip().lower()
+    if ha not in HA_MODES:
+        raise TopologyError(
+            f"ha must be one of {', '.join(HA_MODES)}, not {ha!r}")
+    uses_patroni = ha != "none"
 
     warnings = []
     names = node_names(node_count)
 
     standby_of = [s.strip() for s in (standby_of or []) if s.strip()]
+    if standby_of and not uses_patroni:
+        # A standby is cloned, streamed to and promoted by Patroni; without
+        # it there is nothing to make one, so this is refused up front
+        # rather than deployed as a replica nobody can fail over to.
+        raise TopologyError(
+            f"standbys for {', '.join(standby_of)} need Patroni: a cluster "
+            f"deployed without it (--no-patroni) has Spock nodes only. Drop "
+            f"--standby, or deploy with Patroni."
+        )
     unknown = [name for name in standby_of if name not in names]
     if unknown:
         raise TopologyError(
@@ -157,7 +176,8 @@ def plan_cluster(hosts, cluster_name, node_count, standby_of=None,
                 # Every Spock node is its own Patroni scope: it may only fail
                 # over into its own physical standby, never into a peer.
                 scope=f"{cluster_name}-{name}",
-                config_file=f"/etc/patroni/{name}.yml",
+                config_file=(f"/etc/patroni/{name}.yml" if uses_patroni
+                             else f"{data_root}/{name}/postgresql.conf"),
                 pgpass_file=f"{data_root}/pgpass_{name}",
                 standbys=[],
             )
@@ -185,12 +205,17 @@ def plan_cluster(hosts, cluster_name, node_count, standby_of=None,
         )
 
     # --- etcd ---------------------------------------------------------
-    etcd_members, etcd_note = etcd_management.select_members(hosts)
-    member_names = {host.name for host in etcd_members}
+    # Only Patroni needs a DCS; without it no host is a member and no etcd
+    # is installed, configured or started.
+    if uses_patroni:
+        etcd_members, etcd_note = etcd_management.select_members(hosts)
+        member_names = {host.name for host in etcd_members}
+        if len(etcd_members) == 1:
+            warnings.append(etcd_note)
+    else:
+        etcd_members, member_names = [], set()
     for host in hosts:
         host.is_etcd_member = host.name in member_names
-    if len(etcd_members) == 1:
-        warnings.append(etcd_note)
 
     plan = ClusterPlan(
         cluster_name=cluster_name,
@@ -211,6 +236,9 @@ def plan_cluster(hosts, cluster_name, node_count, standby_of=None,
         synchronous_mode=patroni_sync_mode(synchronous_mode),
         synchronous_node_count=int(synchronous_node_count or 1),
         synchronous_mode_strict=bool(synchronous_mode_strict),
+        edge_sync=str(edge_sync or "off").strip().lower(),
+        ha=ha,
+        edge_sync_count=int(edge_sync_count or 1),
         auto_repair_failover=bool(auto_repair_failover),
         etcd_endpoints=etcd_management.endpoints(etcd_members),
         extra_hba_cidrs=list(extra_hba_cidrs or []),
@@ -223,6 +251,7 @@ def plan_cluster(hosts, cluster_name, node_count, standby_of=None,
 
     _check_port_collisions(plan)
     warnings.extend(check_synchronous(plan))
+    warnings.extend(check_edge_sync(plan))
     return plan, warnings
 
 
@@ -254,6 +283,44 @@ def check_synchronous(plan):
             "synchronous_mode_strict is on: a scope whose standby is down "
             "refuses writes rather than falling back to asynchronous"
         )
+    return notes
+
+
+def check_edge_sync(plan):
+    """Report what turning on synchronous edge commit implies.
+
+    edge_sync and Patroni's own synchronous_mode cannot both drive
+    synchronous_standby_names, so when edge_sync is on the framework owns the
+    GUC and Patroni runs the scope asynchronously — which means the physical
+    standby is folded into the same quorum rather than managed by Patroni.
+    These are consequences to surface, not errors: an operator asked for RPO 0
+    across the mesh and should see what that costs.
+    """
+    if getattr(plan, "edge_sync", "off") != "on":
+        return []
+
+    notes = []
+    peers = len(plan.spock_nodes)
+    if peers < 2:
+        # Not an error here — plan_cluster can build a one-node cluster — but a
+        # single node has no peer to commit to, so edge-sync does nothing.
+        notes.append(
+            f"edge_sync is on but the cluster has {peers} Spock node(s); "
+            f"with no peer to commit to it has no effect until a second node "
+            f"is added"
+        )
+    if plan.synchronous_mode != "off":
+        notes.append(
+            "edge_sync owns synchronous_standby_names, so Patroni's "
+            f"synchronous_mode ({plan.synchronous_mode!r}) is disabled for "
+            "every Spock scope; a physical standby is folded into the edge "
+            "quorum instead of being managed by Patroni"
+        )
+    notes.append(
+        f"edge_sync quorum is ANY {plan.edge_sync_count}: a write blocks until "
+        f"{plan.edge_sync_count} of each scope's peers (and standby) confirm "
+        f"apply — a write cannot commit while that many are unreachable"
+    )
     return notes
 
 

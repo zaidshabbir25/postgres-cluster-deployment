@@ -761,8 +761,11 @@ def build_host(executor, host, plan, run_logger=None):
     if run_logger and details["build_log"]:
         run_logger.info(f"    {host.name}: build log copied to {details['build_log']}")
 
-    details["patroni"] = install_patroni_from_pip(executor, family, node=host.name)
-    details["etcd"] = install_etcd_from_release(
-        executor, host.platform.get("arch", "x86_64"), etcd_version, node=host.name
-    )
+    if getattr(plan, "uses_patroni", True):
+        details["patroni"] = install_patroni_from_pip(executor, family,
+                                                      node=host.name)
+        details["etcd"] = install_etcd_from_release(
+            executor, host.platform.get("arch", "x86_64"), etcd_version,
+            node=host.name
+        )
     return details

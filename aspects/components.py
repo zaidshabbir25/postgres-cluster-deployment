@@ -139,7 +139,9 @@ def rows(plan):
         })
 
     # --- the HA stack -------------------------------------------------
-    if source:
+    if not getattr(plan, "uses_patroni", True):
+        pass  # nothing: the nodes are run with pg_ctl
+    elif source:
         listing.append({
             "name": "Patroni",
             "version": "latest on PyPI",

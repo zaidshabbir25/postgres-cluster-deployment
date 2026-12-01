@@ -49,6 +49,9 @@ Topology
   --list-topologies         show the shapes that file defines, and exit
 
   --nodes N                 number of Spock (multi-master) nodes           [2]
+  --no-patroni              run without Patroni and etcd: every node is a
+                            plain PostgreSQL server started with pg_ctl, so
+                            no standbys and no automatic failover
   --standby n1[,n2]         Spock nodes that get a Patroni standby
   --sync-mode async|sync|quorum
                             how a node replicates to its standby: async can
@@ -354,7 +357,7 @@ PYEOF
 
 cluster_facts() {
   # cluster_facts [name] ->
-  #   "<cluster>|<pg version>|<spock nodes>|<all nodes>|<mode>|<spock major>|<branch>"
+  #   "<cluster>|<pg version>|<spock nodes>|<all nodes>|<mode>|<spock major>|<branch>|<ha>"
   # Empty when nothing is deployed yet.
   python3 - "${1:-}" <<'PYEOF'
 import sys
@@ -379,6 +382,8 @@ print("|".join([
     # Reporting a literal "main" here contradicted them.
     ((plan.source_build or {}).get("spock_branch")
      or default_spock_branch(str(plan.spock_major))),
+    # "patroni" or "none"; a state file from before the field means patroni.
+    getattr(plan, "ha", "patroni") or "patroni",
 ]))
 PYEOF
 }
@@ -611,6 +616,7 @@ SYNC_MODE=""
 SYNC_COUNT=""
 SYNC_STRICT=false
 CLUSTER_NAME=""
+NO_PATRONI=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -670,6 +676,7 @@ while [[ $# -gt 0 ]]; do
       [[ "$1" == "--sync-count" ]] && SYNC_COUNT="$2"
       shift 2 ;;
     --sync-strict) SYNC_STRICT=true; shift ;;
+    --no-patroni) NO_PATRONI=true; ARGS+=("$1"); INTERACTIVE=false; shift ;;
     --clean|--skip-verify|--json)
       ARGS+=("$1"); INTERACTIVE=false; shift ;;
     --pg-extensions)
@@ -760,7 +767,7 @@ if [[ -n "$ADD_COMPONENT" ]]; then
   FACTS="$(cluster_facts "$CLUSTER_NAME")"
   [[ -n "$FACTS" ]] || die "no deployed cluster found — deploy one before adding a component to it"
   IFS='|' read -r FACT_CLUSTER FACT_PG FACT_SPOCK FACT_ALL FACT_MODE \
-    FACT_SPOCK_MAJOR FACT_BRANCH <<<"$FACTS"
+    FACT_SPOCK_MAJOR FACT_BRANCH FACT_HA <<<"$FACTS"
 
   say ""
   say "${BOLD}Adding $ADD_COMPONENT to cluster '$FACT_CLUSTER'${RESET}"
@@ -792,7 +799,7 @@ if [[ -n "$HEALTH_CHECK" ]]; then
   FACTS="$(cluster_facts "$CLUSTER_NAME")"
   [[ -n "$FACTS" ]] || die "no deployed cluster found — deploy one before running its regression suites"
   IFS='|' read -r FACT_CLUSTER FACT_PG FACT_SPOCK FACT_ALL FACT_MODE \
-    FACT_SPOCK_MAJOR FACT_BRANCH <<<"$FACTS"
+    FACT_SPOCK_MAJOR FACT_BRANCH FACT_HA <<<"$FACTS"
 
   say ""
   say "${BOLD}Regression suites for cluster '$FACT_CLUSTER'${RESET}"
@@ -841,7 +848,7 @@ if [[ -n "$REMOVE_NODE" ]]; then
   FACTS="$(cluster_facts "$CLUSTER_NAME")"
   [[ -n "$FACTS" ]] || die "no deployed cluster found - there is nothing to remove a node from"
   IFS='|' read -r FACT_CLUSTER FACT_PG FACT_SPOCK FACT_ALL FACT_MODE \
-    FACT_SPOCK_MAJOR FACT_BRANCH <<<"$FACTS"
+    FACT_SPOCK_MAJOR FACT_BRANCH FACT_HA <<<"$FACTS"
 
   # Which kind of node this is decides what the removal actually does, so say
   # it up front rather than letting the Python side discover it.
@@ -896,7 +903,7 @@ if [[ -n "$ADD_NODE" ]]; then
   FACTS="$(cluster_facts "$CLUSTER_NAME")"
   [[ -n "$FACTS" ]] || die "no deployed cluster found — deploy one before adding a node"
   IFS='|' read -r FACT_CLUSTER FACT_PG FACT_SPOCK FACT_ALL FACT_MODE \
-    FACT_SPOCK_MAJOR FACT_BRANCH <<<"$FACTS"
+    FACT_SPOCK_MAJOR FACT_BRANCH FACT_HA <<<"$FACTS"
 
   say ""
   say "${BOLD}Adding node $ADD_NODE to cluster '$FACT_CLUSTER'${RESET}"
@@ -909,6 +916,16 @@ if [[ -n "$ADD_NODE" ]]; then
   say ""
 
   # --- role ----------------------------------------------------------
+  if [[ "$FACT_HA" == "none" && "$NODE_ROLE" == "standby" ]]; then
+    die "cluster '$FACT_CLUSTER' runs without Patroni, so it cannot take a standby; add a Spock node (--role leader) or redeploy with Patroni"
+  fi
+  if [[ -z "$NODE_ROLE" && "$FACT_HA" == "none" ]]; then
+    say "   ${DIM}This cluster runs without Patroni, so $ADD_NODE will be a Spock node"
+    say "   started with pg_ctl; standbys are not available here.${RESET}"
+    say ""
+    NODE_ROLE="leader"
+    NODE_ARGS+=(--role "$NODE_ROLE")
+  fi
   if [[ -z "$NODE_ROLE" ]]; then
     say "${BOLD}1) What should $ADD_NODE be?${RESET}"
     say "   1) Spock node  — a multi-master peer, cross-wired to every other node,"
@@ -1219,21 +1236,41 @@ if [[ "$INTERACTIVE" == true ]]; then
   fi
   say ""
 
-  # --- 5. standbys ---------------------------------------------------
+  # --- 5. high availability ------------------------------------------
+  # Patroni is the default: it runs every instance, restarts one that dies
+  # and can promote a standby. Saying no gives plain PostgreSQL servers
+  # started with pg_ctl -- fine for a test mesh, with nothing underneath it.
+  say "${BOLD}5) Should Patroni manage the nodes?${RESET}"
+  say "   Patroni runs each PostgreSQL instance, keeps it up, and can promote a"
+  say "   standby when a node fails. It needs etcd on the hosts."
+  say "   ${DIM}Without it every node is a plain server started with pg_ctl: no"
+  say "   standbys, no automatic failover, and a node that stops stays stopped"
+  say "   until 'service start' is run.${RESET}"
+  say ""
+  WANT_PATRONI="$(ask_choice "   Use Patroni for high availability? (y/n)" "y" y n)"
+  say ""
+
+  # --- 6. standbys ---------------------------------------------------
   # Standbys are off by default: they double the instance count and are only
   # worth their cost when a node has to survive its own failure. The list is
-  # asked for only after someone says they want one.
-  say "${BOLD}5) Should any node get a Patroni standby?${RESET}"
+  # asked for only after someone says they want one -- and only with Patroni,
+  # which is what clones, streams to and promotes one.
   NODE_LIST=""
   for ((i = 1; i <= NODES; i++)); do
     NODE_LIST="${NODE_LIST}${NODE_LIST:+, }n$i"
   done
-  say "   A standby is a physical replica Patroni can promote if its node fails."
-  say "   ${DIM}Optional — without one, a failed node stays down until you fix it,"
-  say "   and the other Spock nodes keep serving writes.${RESET}"
-  say ""
   STANDBY=""
-  WANT_STANDBY="$(ask_choice "   Add standbys? (y/n)" "n" y n)"
+  WANT_STANDBY="n"
+  if [[ "$WANT_PATRONI" == "y" ]]; then
+    say "${BOLD}6) Should any node get a Patroni standby?${RESET}"
+    say "   A standby is a physical replica Patroni can promote if its node fails."
+    say "   ${DIM}Optional — without one, a failed node stays down until you fix it,"
+    say "   and the other Spock nodes keep serving writes.${RESET}"
+    say ""
+    WANT_STANDBY="$(ask_choice "   Add standbys? (y/n)" "n" y n)"
+  else
+    say "${BOLD}6) Standbys${RESET} ${DIM}— not available without Patroni; skipped${RESET}"
+  fi
   if [[ "$WANT_STANDBY" == "y" ]]; then
     say ""
     say "   Nodes in this cluster: $NODE_LIST"
@@ -1260,8 +1297,8 @@ if [[ "$INTERACTIVE" == true ]]; then
   fi
   say ""
 
-  # --- 6. remaining options ------------------------------------------
-  say "${BOLD}6) Anything else${RESET} ${DIM}(press Enter to accept each default)${RESET}"
+  # --- 7. remaining options ------------------------------------------
+  say "${BOLD}7) Anything else${RESET} ${DIM}(press Enter to accept each default)${RESET}"
   CLUSTER="$(ask "   Cluster name" "pgedge")"
   SPOCK_MAJOR="$(ask_choice "   Spock major version (50 or 60)" "50" 50 60)"
   if [[ "$MODE" == "packages" ]]; then
@@ -1285,15 +1322,21 @@ if [[ "$INTERACTIVE" == true ]]; then
   fi
   if (( INSTANCES > MACHINE_COUNT )); then
     say "   ${DIM}Several instances share a machine; each one takes the next"
-    say "   port up from these (5432, 5433, ... and 8008, 8009, ...).${RESET}"
+    if [[ "$WANT_PATRONI" == "y" ]]; then
+      say "   port up from these (5432, 5433, ... and 8008, 8009, ...).${RESET}"
+    else
+      say "   port up from this (5432, 5433, ...).${RESET}"
+    fi
     BASE_PORT="$(ask_int "   First PostgreSQL port on each machine" "5432" 1024 65000)"
-    BASE_RESTAPI_PORT="$(ask_int "   First Patroni REST port on each machine" "8008" 1024 65000)"
+    if [[ "$WANT_PATRONI" == "y" ]]; then
+      BASE_RESTAPI_PORT="$(ask_int "   First Patroni REST port on each machine" "8008" 1024 65000)"
+    fi
   fi
   CLEAN="$(ask_choice "   Wipe any previous deployment on these hosts first? (y/n)" "n" y n)"
   say ""
 
-  # --- 7. optional add-ons --------------------------------------------
-  say "${BOLD}7) Any optional pgEdge add-ons?${RESET}"
+  # --- 8. optional add-ons --------------------------------------------
+  say "${BOLD}8) Any optional pgEdge add-ons?${RESET}"
   say "   ${DIM}lolor      stores large objects in its own schema instead of the"
   say "              catalog, so Spock can replicate them"
   say "   snowflake  int8 sequences that embed a node id, so multi-master nodes"
@@ -1339,6 +1382,7 @@ if [[ "$INTERACTIVE" == true ]]; then
              --db-name "$DB_NAME" --db-user "$DB_USER"
              --inventory "$INVENTORY")
   [[ -n "$PG_VERSION" ]] && PLAN_ARGS+=(--pg-version "$PG_VERSION")
+  [[ "$WANT_PATRONI" == "n" ]] && PLAN_ARGS+=(--no-patroni)
   [[ -n "$STANDBY" ]]    && PLAN_ARGS+=(--standby "$STANDBY")
   [[ -n "$CHANNEL" ]]    && PLAN_ARGS+=(--channel "$CHANNEL")
   [[ -n "$PG_EXTENSIONS" ]] && PLAN_ARGS+=(--pg-extensions "$PG_EXTENSIONS")

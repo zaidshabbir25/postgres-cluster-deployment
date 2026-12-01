@@ -16,9 +16,27 @@ Components:
 
 import shlex
 
-from aspects import (etcd_management, patroni_management, service_management, spock_management)
+from aspects import (etcd_management, patroni_management, pg_instance,
+                     service_management, spock_management)
 
 COMPONENTS = ("patroni", "postgres", "etcd")
+
+
+def _unmanaged(plan):
+    """True when the cluster was deployed without Patroni: PostgreSQL is
+    the only component, and it is driven with pg_ctl."""
+    return not getattr(plan, "uses_patroni", True)
+
+
+def _no_patroni(component):
+    return (False, f"this cluster was deployed without Patroni, so there is no "
+                   f"{component} to act on; PostgreSQL itself is "
+                   f"--component postgres")
+
+
+def default_component(plan):
+    """What `service <action>` acts on when no --component is given."""
+    return "postgres" if _unmanaged(plan) else "patroni"
 
 
 def _patronictl(executor, node):
@@ -32,6 +50,22 @@ def _patronictl(executor, node):
 
 def status(executor, plan, node, host=None):
     """Everything running on behalf of one node."""
+    if _unmanaged(plan):
+        running = pg_instance.is_running(executor, plan, node)
+        return {
+            "node": node.name,
+            "host": node.host,
+            # No unit and nothing supervising: active is "not applicable",
+            # which callers tell apart from False.
+            "patroni": {"unit": None, "active": None, "enabled": "n/a"},
+            "postgres": {
+                "role": "primary" if running else None,
+                "state": "running" if running else "stopped",
+                "timeline": None,
+                "port": node.pg_port,
+                "responding": running,
+            },
+        }
     unit = patroni_management.unit_name(node.name)
     entry = {
         "node": node.name,
@@ -83,6 +117,11 @@ def cluster_status(executor_for, plan):
 
 def start(executor, plan, node, component="patroni"):
     """Start a component. Returns (ok, message)."""
+    if _unmanaged(plan):
+        if component != "postgres":
+            return _no_patroni(component)
+        return True, pg_instance.start(executor, plan, node)
+
     if component == "patroni":
         message = patroni_management.start(executor, plan, node)
         return True, message
@@ -116,6 +155,14 @@ def stop(executor, plan, node, component="patroni"):
     exists; with no standby the scope simply has no leader until it is started
     again. Either way the caller is told what happened.
     """
+    if _unmanaged(plan):
+        if component != "postgres":
+            return _no_patroni(component)
+        ok, output = pg_instance.stop(executor, plan, node)
+        return ok, (output or f"PostgreSQL stopped on {node.name}") + (
+            " — nothing restarts it; use `service start` when it should "
+            "come back" if ok else "")
+
     if component == "patroni":
         patroni_management.stop(executor, node.name)
         note = ""
@@ -175,6 +222,13 @@ def restart(executor, plan, node, component="patroni", preserve=True):
     `preserve` (the default) those settings are moved into the scope's DCS
     first, where they survive — and reach the standbys as well.
     """
+    if _unmanaged(plan):
+        if component != "postgres":
+            return _no_patroni(component)
+        # postgresql.conf is the node's own here: nothing rewrites it, so
+        # there is nothing to preserve.
+        return pg_instance.restart(executor, plan, node)
+
     if component == "postgres":
         ok, note = _keep_hand_edits(executor, plan, node, preserve)
         if not ok:
@@ -212,6 +266,11 @@ def reload(executor, plan, node, component="postgres", preserve=True):
     A Patroni reload regenerates postgresql.conf just as a restart does, so
     hand edits are kept the same way first.
     """
+    if _unmanaged(plan):
+        if component != "postgres":
+            return _no_patroni(component)
+        return pg_instance.reload(executor, plan, node)
+
     if component == "postgres":
         ok, note = _keep_hand_edits(executor, plan, node, preserve)
         if not ok:
@@ -232,7 +291,15 @@ def reload(executor, plan, node, component="postgres", preserve=True):
     return False, f"{component} does not support reload"
 
 
+def _no_unit(node):
+    return (False, f"{node.name} runs without Patroni and has no systemd unit: "
+                   f"it is started with pg_ctl and does not start on boot. "
+                   f"Use `service start --node {node.name}` after a reboot.")
+
+
 def enable(executor, plan, node, component="patroni"):
+    if _unmanaged(plan):
+        return _no_unit(node)
     unit = (patroni_management.unit_name(node.name) if component == "patroni"
             else etcd_management.UNIT)
     ok, output = executor.try_run(f"systemctl enable {unit}", node=node.name)
@@ -240,6 +307,8 @@ def enable(executor, plan, node, component="patroni"):
 
 
 def disable(executor, plan, node, component="patroni"):
+    if _unmanaged(plan):
+        return _no_unit(node)
     unit = (patroni_management.unit_name(node.name) if component == "patroni"
             else etcd_management.UNIT)
     ok, output = executor.try_run(f"systemctl disable {unit}", node=node.name)
@@ -248,6 +317,10 @@ def disable(executor, plan, node, component="patroni"):
 
 def logs(executor, plan, node, component="patroni", lines=50):
     """Recent log output for a component."""
+    if _unmanaged(plan):
+        if component != "postgres":
+            return _no_patroni(component)[1]
+        return pg_instance.logs(executor, plan, node, lines=lines)
     if component == "patroni":
         return patroni_management.logs(executor, node.name, lines=lines)
     if component == "etcd":
@@ -308,6 +381,9 @@ def switchover(executor, plan, node, candidate=None, executor_for=None,
     with it the candidate's slot copies are checked first, and a member
     that would strand the peers is refused unless `force`.
     """
+    if _unmanaged(plan):
+        return False, ("this cluster runs without Patroni: it has no standbys "
+                       "and nothing to switch over to")
     if not node.is_spock:
         return False, f"{node.name} is not a scope leader"
     if not node.standbys:
@@ -340,6 +416,9 @@ def switchover(executor, plan, node, candidate=None, executor_for=None,
 
 def reinitialise(executor, plan, node, member):
     """Rebuild a member from its current leader."""
+    if _unmanaged(plan):
+        return False, ("this cluster runs without Patroni: there are no "
+                       "members to rebuild from a leader")
     ok, output = patroni_management.reinitialise(
         executor, node, member, node_name=node.name
     )

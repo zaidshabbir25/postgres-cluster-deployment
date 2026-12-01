@@ -31,6 +31,7 @@ from aspects import (
     inventory,
     package_management,
     patroni_management,
+    pg_instance,
     pg_extensions,
     pg_server_management,
     platform_detect,
@@ -302,7 +303,8 @@ def add(cluster_name, host_name=None, node_name=None, source_node=None,
             data_dir=f"{plan.data_root}/{name}",
             # A new Spock node is the leader of its own new scope.
             scope=f"{plan.cluster_name}-{name}",
-            config_file=f"/etc/patroni/{name}.yml",
+            config_file=(f"/etc/patroni/{name}.yml" if plan.uses_patroni
+                         else f"{plan.data_root}/{name}/postgresql.conf"),
             pgpass_file=f"{plan.data_root}/pgpass_{name}",
             spock_major=wanted_spock,
         )
@@ -316,8 +318,11 @@ def add(cluster_name, host_name=None, node_name=None, source_node=None,
                     if plan.deploy_mode == "source" else
                     f" (cluster runs spock{plan.spock_major})"))
         log.info(f"    postgres  : {node.address}:{node.pg_port}")
-        log.info(f"    patroni   : {node.address}:{node.restapi_port}")
-        log.info(f"    scope     : {node.scope}")
+        if plan.uses_patroni:
+            log.info(f"    patroni   : {node.address}:{node.restapi_port}")
+            log.info(f"    scope     : {node.scope}")
+        else:
+            log.info("    patroni   : none — started with pg_ctl")
         log.info(f"    joining   : via {source.name} "
                  f"({len(plan.spock_nodes)} existing node(s))")
         log.info("")
@@ -472,7 +477,9 @@ def add(cluster_name, host_name=None, node_name=None, source_node=None,
                 packages = platform_detect.server_packages(
                     target_host.family, wanted_major, wanted_spock
                 )
-                packages += platform_detect.patroni_packages(target_host.family)
+                if plan.uses_patroni:
+                    packages += platform_detect.patroni_packages(
+                        target_host.family)
                 log.info(f"    installing {', '.join(packages)}")
                 package_management.install(
                     executor, target_host.family, packages, node=node.name
@@ -574,11 +581,20 @@ def add(cluster_name, host_name=None, node_name=None, source_node=None,
         # --- 3. widen pg_hba on the existing nodes --------------------
         log.step_start(
             "Authorise the new node on its peers",
-            "rewrite pg_hba on every existing node and reload Patroni",
+            "rewrite pg_hba on every existing node and reload "
+            + ("Patroni" if plan.uses_patroni else "it"),
         )
         reloaded, hba_problems, dormant = [], [], []
         for existing in existing_nodes:
             existing_executor = _executor_for(plan, existing.host, executors, log)
+            if not plan.uses_patroni:
+                pg_instance.write_hba(existing_executor, plan, existing)
+                ok, output = pg_instance.reload(existing_executor, plan, existing)
+                if ok:
+                    reloaded.append(existing.name)
+                else:
+                    hba_problems.append(f"{existing.name}: {output[:200]}")
+                continue
             # Regenerating from the plan (which now includes the new node)
             # widens pg_hba; Patroni rewrites pg_hba.conf on reload.
             patroni_management.write_config(existing_executor, plan, existing,
@@ -620,8 +636,10 @@ def add(cluster_name, host_name=None, node_name=None, source_node=None,
         if hba_problems:
             log.step_end("failed", "; ".join(hba_problems))
             raise AddNodeError(
-                "could not reload Patroni on every running node, so the new "
-                "node's replication connections would be refused:\n  "
+                "could not reload "
+                + ("Patroni" if plan.uses_patroni else "PostgreSQL")
+                + " on every running node, so the new node's replication "
+                "connections would be refused:\n  "
                 + "\n  ".join(hba_problems)
             )
         log.step_end(
@@ -631,24 +649,37 @@ def add(cluster_name, host_name=None, node_name=None, source_node=None,
         )
 
         # --- 4. bring the new node up ---------------------------------
-        log.step_start("Bootstrap the new node with Patroni",
-                       f"scope {node.scope}")
-        patroni_management.write_config(executor, plan, node, run_logger=log)
-        unit = patroni_management.write_service_unit(executor, plan, node)
-        log.info(f"    {node.config_file}, {unit}")
-        message = patroni_management.start(executor, plan, node, run_logger=log)
-        log.info(f"    {message}")
-        ok, role, detail = patroni_management.wait_for_role(
-            executor, node, ["Leader", "Master", "Primary"], timeout=420,
-            run_logger=log,
-        )
-        if not ok:
-            logs = patroni_management.logs(executor, node.name)
-            log.step_end("failed", f"never became leader ({detail})")
-            raise AddNodeError(
-                f"{name} did not bootstrap as leader of {node.scope}: {detail}\n{logs}"
+        if not plan.uses_patroni:
+            log.step_start("Start the new node", "initdb and pg_ctl")
+            pg_instance.initialise(executor, plan, node, run_logger=log)
+            log.info(f"    {pg_instance.start(executor, plan, node, run_logger=log)}")
+            ok, detail = pg_instance.wait_for_primary(executor, plan, node)
+            if not ok:
+                logs = pg_instance.logs(executor, plan, node, lines=40)
+                log.step_end("failed", detail)
+                raise AddNodeError(f"{name} did not come up: {detail}\n{logs}")
+            log.step_end("passed", detail)
+        else:
+            log.step_start("Bootstrap the new node with Patroni",
+                           f"scope {node.scope}")
+            patroni_management.write_config(executor, plan, node, run_logger=log)
+            unit = patroni_management.write_service_unit(executor, plan, node)
+            log.info(f"    {node.config_file}, {unit}")
+            message = patroni_management.start(executor, plan, node,
+                                               run_logger=log)
+            log.info(f"    {message}")
+            ok, role, detail = patroni_management.wait_for_role(
+                executor, node, ["Leader", "Master", "Primary"], timeout=420,
+                run_logger=log,
             )
-        log.step_end("passed", f"{role} of {node.scope}")
+            if not ok:
+                logs = patroni_management.logs(executor, node.name)
+                log.step_end("failed", f"never became leader ({detail})")
+                raise AddNodeError(
+                    f"{name} did not bootstrap as leader of {node.scope}: "
+                    f"{detail}\n{logs}"
+                )
+            log.step_end("passed", f"{role} of {node.scope}")
 
         # --- 5. spock on the new node ---------------------------------
         log.step_start("Prepare Spock on the new node",

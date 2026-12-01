@@ -28,6 +28,7 @@ from aspects import (
     inventory,
     package_management,
     patroni_management,
+    pg_instance,
     pg_extensions,
     pg_server_management,
     platform_detect,
@@ -172,7 +173,10 @@ class ClusterDeployer:
             executor = self.executor_for_host(host.name)
 
             for node in self.plan.nodes_on(host.name):
-                patroni_management.stop(executor, node.name)
+                if self.plan.uses_patroni:
+                    patroni_management.stop(executor, node.name)
+                elif node.bin_dir:
+                    pg_instance.stop(executor, self.plan, node)
 
             # Instances this deployment does not know about — a standby from an
             # earlier run, say — must go before etcd is purged. They are still
@@ -199,8 +203,11 @@ class ClusterDeployer:
                 executor.try_run(f"rm -rf {node.data_dir}", node=node.name)
                 executor.try_run(f"rm -f {node.config_file}", node=node.name)
 
-        message = ("previous Patroni instances stopped, data directories and "
-                   "etcd state removed")
+        if self.plan.uses_patroni:
+            message = ("previous Patroni instances stopped, data directories "
+                       "and etcd state removed")
+        else:
+            message = "previous servers stopped and data directories removed"
         if leftovers:
             message += f"; removed {len(leftovers)} leftover instance(s): " \
                        f"{', '.join(leftovers)}"
@@ -565,6 +572,49 @@ class ClusterDeployer:
         return (f"{len(standbys)} standby node(s) streaming from their leaders"
                 f" ({self.plan.synchronous_mode} synchronous mode)")
 
+    # --- the no-Patroni path --------------------------------------------
+
+    def step_pg_config(self):
+        """initdb every node and write its settings: what Patroni's bootstrap
+        would have done, with nothing managing the result afterwards."""
+        for node in self.plan.nodes:
+            executor = self.executor_for_node(node)
+            path = pg_instance.initialise(executor, self.plan, node,
+                                          run_logger=self.log)
+            self.log.info(f"    {node.name}: {node.data_dir} initialised, "
+                          f"settings in {path}")
+        return f"{len(self.plan.nodes)} node(s) initialised with pg_hba and GUCs"
+
+    def step_start_servers(self):
+        """Start every node with pg_ctl and wait until it takes writes."""
+        for node in self.plan.nodes:
+            executor = self.executor_for_node(node)
+            conflict = pg_instance.port_conflict(executor, node)
+            if conflict:
+                self.log.warn(f"{node.name}: {conflict}")
+            message = pg_instance.start(executor, self.plan, node,
+                                        run_logger=self.log)
+            self.log.info(f"    {node.name}: {message}")
+
+        failures, servers = [], {}
+        for node in self.plan.nodes:
+            executor = self.executor_for_node(node)
+            ok, detail = pg_instance.wait_for_primary(executor, self.plan, node,
+                                                      timeout=180)
+            servers[node.name] = {"port": node.pg_port, "ok": ok,
+                                  "detail": detail}
+            if ok:
+                self.log.info(f"    {node.name}: {detail}")
+            else:
+                failures.append(
+                    f"{node.name} did not come up ({detail})\n"
+                    + pg_instance.logs(executor, self.plan, node, lines=40))
+        self.results["servers"] = servers
+        if failures:
+            raise RuntimeError("\n\n".join(failures))
+        return (f"{len(self.plan.nodes)} PostgreSQL server(s) accepting writes; "
+                f"no Patroni, so nothing restarts a node that stops")
+
     def step_validate_patroni(self):
         problems, scopes = [], {}
         for scope, members in self.plan.scopes().items():
@@ -797,7 +847,9 @@ class ClusterDeployer:
 
             if self.clean:
                 self._step("Clean previous deployment",
-                           "stop Patroni, wipe data directories and etcd state",
+                           ("stop Patroni, wipe data directories and etcd state"
+                            if self.plan.uses_patroni
+                            else "stop the servers and wipe data directories"),
                            self.step_clean, required=False)
 
             self._step("Install prerequisites",
@@ -806,8 +858,9 @@ class ClusterDeployer:
 
             if self.plan.deploy_mode == "source":
                 self._step("Build PostgreSQL and Spock from source",
-                           "patch, configure, make, install; Patroni via pip, "
-                           "etcd from official release",
+                           "patch, configure, make, install"
+                           + ("; Patroni via pip, etcd from official release"
+                              if self.plan.uses_patroni else ""),
                            self.step_source_build)
             else:
                 self._step("Configure pgEdge repository",
@@ -817,9 +870,10 @@ class ClusterDeployer:
                            f"pg{self.plan.pg_major} + spock{self.plan.spock_major} "
                            f"+ contrib (dblink)",
                            self.step_install_server)
-                self._step("Install Patroni and etcd packages",
-                           "high availability and the DCS behind it",
-                           self.step_install_patroni)
+                if self.plan.uses_patroni:
+                    self._step("Install Patroni and etcd packages",
+                               "high availability and the DCS behind it",
+                               self.step_install_patroni)
 
             if self.plan.pg_extensions:
                 self._step(
@@ -832,30 +886,42 @@ class ClusterDeployer:
                        ".pgpass, pg_service.conf and pg_hba for every node",
                        self.step_auth)
 
-            self._step("Configure and start etcd",
-                       f"{len(self.plan.etcd_hosts)} member(s)",
-                       self.step_etcd)
+            if self.plan.uses_patroni:
+                self._step("Configure and start etcd",
+                           f"{len(self.plan.etcd_hosts)} member(s)",
+                           self.step_etcd)
 
-            self._step("Write Patroni configuration",
-                       f"{len(self.plan.nodes)} node(s), "
-                       f"{len(self.plan.scopes())} scope(s)",
-                       self.step_patroni_config)
+                self._step("Write Patroni configuration",
+                           f"{len(self.plan.nodes)} node(s), "
+                           f"{len(self.plan.scopes())} scope(s)",
+                           self.step_patroni_config)
 
-            self._step("Bootstrap Spock nodes with Patroni",
-                       f"{len(self.plan.spock_nodes)} scope leader(s)",
-                       self.step_start_leaders)
+                self._step("Bootstrap Spock nodes with Patroni",
+                           f"{len(self.plan.spock_nodes)} scope leader(s)",
+                           self.step_start_leaders)
 
-            if self.plan.standby_nodes:
-                self._step("Add standby nodes",
-                           ", ".join(
-                               f"{n.name} follows {n.leader}"
-                               for n in self.plan.standby_nodes
-                           ),
-                           self.step_start_standbys)
+                if self.plan.standby_nodes:
+                    self._step("Add standby nodes",
+                               ", ".join(
+                                   f"{n.name} follows {n.leader}"
+                                   for n in self.plan.standby_nodes
+                               ),
+                               self.step_start_standbys)
 
-            self._step("Validate Patroni cluster",
-                       "every scope has a leader and all members are streaming",
-                       self.step_validate_patroni)
+                self._step("Validate Patroni cluster",
+                           "every scope has a leader and all members are streaming",
+                           self.step_validate_patroni)
+            else:
+                # No HA layer: the tool does what Patroni's bootstrap would
+                # have done and then leaves the servers to themselves.
+                self._step("Initialise PostgreSQL data directories",
+                           f"{len(self.plan.nodes)} node(s): initdb, "
+                           f"postgresql.conf and pg_hba from the plan",
+                           self.step_pg_config)
+
+                self._step("Start PostgreSQL servers",
+                           "pg_ctl on every node — no Patroni, no standbys",
+                           self.step_start_servers)
 
             self._step("Create Spock extensions",
                        "spock and dblink on every Spock node",
@@ -1041,6 +1107,12 @@ def deploy(options, confirm=None):
             if options.get("synchronous_mode_strict") is not None
             else defaults.get("synchronous_mode_strict", False)
         ),
+        edge_sync=options.get("edge_sync") or defaults.get("edge_sync", "off"),
+        edge_sync_count=int(
+            options.get("edge_sync_count")
+            or defaults.get("edge_sync_count", 1)
+        ),
+        ha=options.get("ha") or defaults.get("ha", "patroni"),
         run_id=run_id,
     )
 
