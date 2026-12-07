@@ -224,6 +224,31 @@ def test_service_control_drives_postgres_and_refuses_the_rest():
     assert not any("patronictl" in c for c in executor.commands)
 
 
+def test_stop_reports_success_when_the_server_ends_up_down():
+    """pg_ctl can exit non-zero (already stopped) or lose its reply to a flaky
+    transport; a stop that left the server down is still a success."""
+    plan = plan_without_patroni()
+    node = plan.node("n1")
+    # pg_ctl stop drops its reply, but the status probe shows nothing running.
+    executor = FakeExecutor({"-w stop": (False, ""), " status": (False, "")})
+
+    ok, message = cluster_services.stop(executor, plan, node, "postgres")
+
+    assert ok, message
+
+
+def test_stop_reports_failure_when_the_server_is_still_up():
+    plan = plan_without_patroni()
+    node = plan.node("n1")
+    # stop failed and a postmaster is still answering: a real failure.
+    executor = FakeExecutor({"-w stop": (False, "could not stop"),
+                             " status": (True, "server running")})
+
+    ok, _ = cluster_services.stop(executor, plan, node, "postgres")
+
+    assert not ok
+
+
 def test_switchover_and_enable_have_nothing_to_do():
     plan = plan_without_patroni()
     node = plan.node("n1")

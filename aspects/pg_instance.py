@@ -154,12 +154,24 @@ def start(executor, plan, node, run_logger=None):
 
 
 def stop(executor, plan, node, mode="fast"):
-    """Stop the postmaster, tolerating one that is already down.
-    Returns (ok, output)."""
-    return pg_server_management.stop_server(
+    """Stop the postmaster. Returns (ok, output).
+
+    Success means the server is down afterwards — whether this call stopped
+    it, it was already stopped, or a flaky transport lost pg_ctl's own reply.
+    pg_ctl exits non-zero on an already-stopped server and says nothing when
+    the SSH channel drops mid-command, so trusting its exit code alone reports
+    a stop that worked as a failure. The end state is the truth: if no
+    postmaster is running on this data directory, the stop succeeded.
+    """
+    ok, output = pg_server_management.stop_server(
         executor, node.bin_dir, node.data_dir, plan.db_user, mode=mode,
         node=node.name,
     )
+    if ok and output:
+        return True, output
+    if not is_running(executor, plan, node):
+        return True, output or f"PostgreSQL is not running on {node.name}"
+    return False, output or f"PostgreSQL on {node.name} did not stop"
 
 
 def restart(executor, plan, node):
