@@ -18,6 +18,7 @@ import shlex
 import socket
 import tarfile
 import time
+import uuid
 from pathlib import Path
 
 try:
@@ -339,6 +340,15 @@ class SSHExecutor:
                 err = stderr.read().decode("utf-8", errors="replace")
                 exit_code = stdout.channel.recv_exit_status()
                 output = out + err
+                # -1 is not a command's exit code (a POSIX shell exits 0-255):
+                # paramiko returns it when the channel closed before any status
+                # arrived, i.e. the connection dropped mid-command. Treat it
+                # like any transport error so the branch below reconnects and
+                # retries, rather than surfacing it as "command failed".
+                if exit_code == -1:
+                    raise paramiko.SSHException(
+                        "channel closed before an exit status arrived "
+                        "(connection dropped mid-command)")
                 self._record(node, full, exit_code, output, time.time() - started)
                 return exit_code, output
             except socket.timeout as exc:
@@ -359,6 +369,61 @@ class SSHExecutor:
         if exit_code != 0:
             raise CommandFailed(self.host, message or command, exit_code, output)
         return output
+
+    def run_detached(self, command, user="root", timeout=DEFAULT_TIMEOUT,
+                     node=None, message="", poll_interval=10):
+        """Run a long command without holding the SSH channel open for its
+        whole duration, and raise CommandFailed on a non-zero exit like run().
+
+        A flaky link drops the channel during a command that runs for a minute
+        or more with no output (a git clone, a make), and then the command is
+        reported as failed although nothing was wrong with it. This launches
+        the command detached on the host — its own session, output to a file,
+        exit status to a sentinel — so closing the channel cannot signal it,
+        then polls short status checks until it finishes. Only those short
+        checks cross the wire, and each one reconnects on a drop through
+        exec_run's own retry loop, so the long work survives any number of
+        drops. Returns the command's combined output.
+        """
+        tag = f"/tmp/.pgcd-{uuid.uuid4().hex}"
+        log, done, pidf = f"{tag}.log", f"{tag}.done", f"{tag}.pid"
+        # setsid: a new session, so the SIGHUP that closing the channel sends
+        # does not reach it. The sentinel is written last, so it appears only
+        # once the real exit code is known.
+        inner = f"({command}) >{log} 2>&1; echo $? >{done}"
+        launch = (f"setsid sh -c {shlex.quote(inner)} >/dev/null 2>&1 & "
+                  f"echo $! >{pidf}")
+        self.run(launch, user=user, node=node,
+                 message=(f"launch {message}" if message else "launch"))
+
+        deadline = time.time() + timeout
+        while True:
+            ok, status = self.try_run(
+                f"if [ -s {done} ]; then cat {done}; else echo __running__; fi",
+                user=user, node=node,
+            )
+            status = (status or "").strip()
+            if ok and status.isdigit():
+                code = int(status)
+                _, output = self.try_run(f"cat {log} 2>/dev/null",
+                                         user=user, node=node)
+                self.try_run(f"rm -f {log} {done} {pidf}", user=user, node=node)
+                if code != 0:
+                    raise CommandFailed(self.host, message or command, code,
+                                        output)
+                return output
+            if time.time() > deadline:
+                # Best effort: kill the whole session, then clean up.
+                self.try_run(
+                    f"kill -TERM -$(cat {pidf} 2>/dev/null) 2>/dev/null; "
+                    f"rm -f {log} {done} {pidf}",
+                    user=user, node=node,
+                )
+                raise TimeoutError(
+                    f"[{self.host}] {message or command} did not finish "
+                    f"within {timeout}s"
+                )
+            time.sleep(poll_interval)
 
     def try_run(self, command, user="root", timeout=DEFAULT_TIMEOUT, node=None):
         """Run a command, tolerating failure. Returns (ok, output).
@@ -530,6 +595,13 @@ class LocalExecutor(SSHExecutor):
                 if part and _os.path.normpath(part) != _os.path.normpath(venv_bin)
             )
         return env
+
+    def run_detached(self, command, user="root", timeout=DEFAULT_TIMEOUT,
+                     node=None, message="", poll_interval=10):
+        """Local commands run in a subprocess that no SSH channel fronts, so
+        there is nothing to drop: run it normally."""
+        return self.run(command, user=user, timeout=timeout, node=node,
+                        message=message)
 
     def exec_run(self, command, user="root", timeout=DEFAULT_TIMEOUT, node=None):
         import subprocess

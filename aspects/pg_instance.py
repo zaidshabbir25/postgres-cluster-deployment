@@ -154,12 +154,24 @@ def start(executor, plan, node, run_logger=None):
 
 
 def stop(executor, plan, node, mode="fast"):
-    """Stop the postmaster, tolerating one that is already down.
-    Returns (ok, output)."""
-    return pg_server_management.stop_server(
+    """Stop the postmaster. Returns (ok, output).
+
+    Success means the server is down afterwards — whether this call stopped
+    it, it was already stopped, or a flaky transport lost pg_ctl's own reply.
+    pg_ctl exits non-zero on an already-stopped server and says nothing when
+    the SSH channel drops mid-command, so trusting its exit code alone reports
+    a stop that worked as a failure. The end state is the truth: if no
+    postmaster is running on this data directory, the stop succeeded.
+    """
+    ok, output = pg_server_management.stop_server(
         executor, node.bin_dir, node.data_dir, plan.db_user, mode=mode,
         node=node.name,
     )
+    if ok and output:
+        return True, output
+    if not is_running(executor, plan, node):
+        return True, output or f"PostgreSQL is not running on {node.name}"
+    return False, output or f"PostgreSQL on {node.name} did not stop"
 
 
 def restart(executor, plan, node):
@@ -217,6 +229,73 @@ def logs(executor, plan, node, lines=50):
         node=node.name,
     )
     return (output or "").strip() or f"no log output yet for {node.name}"
+
+
+def configured_preload(executor, plan, node):
+    """shared_preload_libraries as the config files will load it at next start.
+
+    postgresql.auto.conf (what ALTER SYSTEM writes) overrides postgresql.conf,
+    so it is read first. Returns the list, or [] when neither names it.
+    """
+    import re
+    for conf in (f"{node.data_dir.rstrip('/')}/postgresql.auto.conf",
+                 config_file(node)):
+        ok, out = executor.try_run(
+            f"grep -E '^[[:space:]]*shared_preload_libraries' "
+            f"{shlex.quote(conf)} 2>/dev/null | tail -1",
+            node=node.name,
+        )
+        if ok and (out or "").strip():
+            match = re.search(r"=\s*'?([^'\n]*)'?", out)
+            if match:
+                # A list GUC is written '"spock", "lolor"': each element may
+                # carry its own double quotes, so strip those and the spaces.
+                return [part.strip().strip('"').strip()
+                        for part in match.group(1).split(",")
+                        if part.strip().strip('"').strip()]
+    return []
+
+
+def apply_preload(executor, plan, node, libraries):
+    """Extend this node's shared_preload_libraries with ALTER SYSTEM.
+
+    There is no DCS without Patroni, so the setting is written to the node's
+    own postgresql.auto.conf. Extended, never replaced: setting it to just the
+    new library would unload spock and take replication with it. Returns
+    (ok, value) where value is what the config will now load at next start.
+    """
+    from aspects import pg_extensions
+
+    configured = configured_preload(executor, plan, node)
+    if not configured:
+        # Nothing in the files names it yet: build on what is loaded now so
+        # spock is never dropped.
+        configured = pg_extensions.preloaded_libraries(executor, plan, node)
+    wanted = list(configured)
+    for library in libraries:
+        if library not in wanted:
+            wanted.append(library)
+    value = ",".join(wanted)
+    if wanted == configured:
+        return True, value
+    # shared_preload_libraries is a list GUC. ALTER SYSTEM SET ... = 'a,b'
+    # stores the whole comma string as ONE library ("could not access file
+    # a,b"), so each library is passed as its own quoted element and Postgres
+    # records a proper list.
+    elements = ", ".join("'" + lib.replace("'", "''") + "'" for lib in wanted)
+    code, output = pg_server_management.psql(
+        executor, node.bin_dir, node.pg_port, plan.db_user,
+        f"ALTER SYSTEM SET shared_preload_libraries = {elements};",
+        dbname=plan.db_name, node=node.name, check=False,
+    )
+    if code != 0:
+        return False, output.strip()
+    pg_server_management.psql(
+        executor, node.bin_dir, node.pg_port, plan.db_user,
+        "SELECT pg_reload_conf();", dbname=plan.db_name, node=node.name,
+        check=False,
+    )
+    return True, value
 
 
 def remove_instance(executor, plan, node):

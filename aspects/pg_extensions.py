@@ -80,6 +80,11 @@ class ExtensionSpec:
     binary: str = ""               # for a tool: the file it produces
     module: str = ""               # shared library defining the GUC; default: name
     preload: bool = False          # must be in shared_preload_libraries
+    # Session GUCs to SET before CREATE EXTENSION, in the same session. For
+    # lolor, allow_other_sessions: it refuses to be created while other
+    # sessions are connected to the database (Patroni keeps some open), and
+    # the setting lifts that guard for this one statement.
+    create_session_gucs: tuple = ()
     guc: str = ""                  # per-node identity GUC, if it has one
     guc_max: int = 0
     min_pg_major: int = 0
@@ -119,6 +124,7 @@ CATALOG = {
         # The hook that protects large objects when the extension is dropped is
         # only in place in every backend when the library is preloaded.
         preload=True,
+        create_session_gucs=(("lolor.allow_other_sessions", "on"),),
         guc="lolor.node",
         # Four low bits of every large-object OID lolor generates, so 1-15 and
         # no more. 0 means unset.
@@ -460,11 +466,14 @@ def checkout(executor, spec, ref, node=None):
     """Clone one extension at a branch or tag. Returns (dir, revision)."""
     target = f"{BUILD_ROOT}/{spec.name}"
     executor.run(f"mkdir -p {BUILD_ROOT}", node=node)
-    executor.run(f"rm -rf {shlex.quote(target)}", node=node)
-    executor.run(
+    # rm and clone as one command: a transport drop retries the whole thing,
+    # and git clone refuses a target directory that a partial clone left
+    # behind, so the retry must clear it first.
+    executor.run_detached(
+        f"rm -rf {shlex.quote(target)} && "
         f"git clone --branch {shlex.quote(ref)} --depth 1 "
         f"{spec.repo} {shlex.quote(target)}",
-        node=node, message=f"clone {spec.name}@{ref}",
+        node=node, message=f"clone {spec.name}@{ref}", timeout=900,
     )
     _, revision = executor.try_run(
         f"git -C {shlex.quote(target)} rev-parse --short HEAD", node=node
@@ -500,11 +509,11 @@ def _build_pgxs(executor, spec, source_dir, bin_dir, node=None, jobs=None):
 
     executor.try_run(f"cd {shlex.quote(source_dir)} && {env} make clean",
                      node=node)
-    executor.run(
+    executor.run_detached(
         f"cd {shlex.quote(source_dir)} && {env} make {jobs_flag}",
         node=node, message=f"make {spec.name}", timeout=1800,
     )
-    executor.run(
+    executor.run_detached(
         f"cd {shlex.quote(source_dir)} && {env} make install",
         node=node, message=f"make install {spec.name}", timeout=900,
     )
@@ -550,7 +559,7 @@ def _build_tool(executor, spec, source_dir, node=None, arch=""):
     binary = spec.binary or spec.name
     installed = f"{TOOL_BIN_DIR}/{binary}"
 
-    executor.run(
+    executor.run_detached(
         f"cd {shlex.quote(source_dir)} && "
         # GOTOOLCHAIN=auto lets Go fetch the exact toolchain go.mod asks for,
         # which is how it is meant to work. Red Hat's packages default it to
@@ -759,7 +768,16 @@ def create_on_node(executor, plan, node, selections=None, run_logger=None,
             )
 
         if not is_created(executor, plan, node, spec):
-            statement = f"CREATE EXTENSION IF NOT EXISTS {spec.name};"
+            # Any session GUC the extension needs set before it is created,
+            # in the same -c so it is the same session: lolor refuses CREATE
+            # EXTENSION while other sessions are connected unless
+            # lolor.allow_other_sessions is on, and on a Patroni cluster the
+            # leader always has Patroni's own connections open.
+            prelude = "".join(
+                f"SET {guc} = {value}; "
+                for guc, value in spec.create_session_gucs
+            )
+            statement = f"{prelude}CREATE EXTENSION IF NOT EXISTS {spec.name};"
             if strict:
                 pg_server_management.psql(
                     executor, node.bin_dir, node.pg_port, plan.db_user,

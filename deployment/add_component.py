@@ -28,7 +28,7 @@ such rather than reinstalled — so a half-finished run can simply be repeated.
 
 import time
 
-from aspects import patroni_management, pg_extensions, state
+from aspects import patroni_management, pg_extensions, pg_instance, state
 from aspects.logging_setup import RunLogger, new_run_id
 from aspects.ssh_executor import build_executor
 
@@ -54,6 +54,33 @@ def _executor_for(plan, host_name, cache, run_logger):
         executor.connect()
         cache[host_name] = executor
     return cache[host_name]
+
+
+def _preload_report(plan, executors, log, libraries):
+    """Per node: what the config will load and what the server loads now.
+
+    On a Patroni cluster this is the DCS view; without Patroni it reads each
+    node's own postgresql.auto.conf against its running setting. The two differ
+    exactly while a restart is outstanding, which is what the caller needs.
+    """
+    if plan.uses_patroni:
+        return patroni_management.preload_report(
+            lambda node: _executor_for(plan, node.host, executors, log),
+            plan, libraries,
+        )
+    rows = []
+    for node in plan.nodes:
+        executor = _executor_for(plan, node.host, executors, log)
+        configured = pg_instance.configured_preload(executor, plan, node)
+        loaded = pg_extensions.preloaded_libraries(executor, plan, node)
+        rows.append({
+            "node": node.name,
+            "configured": configured,
+            "loaded": loaded,
+            "missing_from_dcs": [l for l in libraries if l not in configured],
+            "not_loaded": [l for l in libraries if l not in loaded],
+        })
+    return rows
 
 
 def merge(existing, additions):
@@ -130,33 +157,46 @@ def add(cluster_name, components, db_password=None, restart=False,
         if preload:
             log.step_start("Add to shared_preload_libraries",
                            f"{', '.join(preload)}, once per scope")
-            for scope, members in plan.scopes().items():
-                leader = next((m for m in members if m.is_spock), members[0])
-                executor = _executor_for(plan, leader.host, executors, log)
-                ok, detail = patroni_management.apply_preload(
-                    executor, plan, leader, preload
-                )
-                if ok:
-                    log.info(f"    {scope}: {detail}")
-                else:
-                    warnings.append(f"{scope}: {detail}")
-                    log.warn(warnings[-1])
-            log.step_end("passed" if not warnings else "failed",
-                         f"{len(plan.scopes())} scope(s)")
+            if plan.uses_patroni:
+                for scope, members in plan.scopes().items():
+                    leader = next((m for m in members if m.is_spock), members[0])
+                    executor = _executor_for(plan, leader.host, executors, log)
+                    ok, detail = patroni_management.apply_preload(
+                        executor, plan, leader, preload
+                    )
+                    if ok:
+                        log.info(f"    {scope}: {detail}")
+                    else:
+                        warnings.append(f"{scope}: {detail}")
+                        log.warn(warnings[-1])
+                unit = f"{len(plan.scopes())} scope(s)"
+            else:
+                # No DCS and no scopes: ALTER SYSTEM on every node directly.
+                for node in plan.nodes:
+                    executor = _executor_for(plan, node.host, executors, log)
+                    ok, detail = pg_instance.apply_preload(
+                        executor, plan, node, preload
+                    )
+                    if ok:
+                        log.info(f"    {node.name}: "
+                                 f"shared_preload_libraries = {detail}")
+                    else:
+                        warnings.append(f"{node.name}: {detail}")
+                        log.warn(warnings[-1])
+                unit = f"{len(plan.nodes)} node(s)"
+            log.step_end("passed" if not warnings else "failed", unit)
 
             # --- 3. the restart it costs ------------------------------
             # Every node, not every scope: a standby has to load the library
             # too, or it cannot replay what its leader writes.
-            report = patroni_management.preload_report(
-                lambda node: _executor_for(plan, node.host, executors, log),
-                plan, preload,
-            )
+            report = _preload_report(plan, executors, log, preload)
             for row in report:
                 if row["missing_from_dcs"]:
                     warnings.append(
-                        f"{row['node']}: the DCS does not list "
-                        f"{', '.join(row['missing_from_dcs'])} — its scope was "
-                        f"not configured"
+                        f"{row['node']}: "
+                        + ("the DCS does not list " if plan.uses_patroni
+                           else "its config does not list ")
+                        + f"{', '.join(row['missing_from_dcs'])} — not configured"
                     )
                     log.warn(warnings[-1])
                 if row["not_loaded"]:
@@ -168,7 +208,11 @@ def add(cluster_name, components, db_password=None, restart=False,
                 for name in list(pending):
                     node = plan.node(name)
                     executor = _executor_for(plan, node.host, executors, log)
-                    ok, output = patroni_management.restart_member(executor, node)
+                    if plan.uses_patroni:
+                        ok, output = patroni_management.restart_member(
+                            executor, node)
+                    else:
+                        ok, output = pg_instance.restart(executor, plan, node)
                     if ok:
                         pending.remove(name)
                         log.info(f"    {name}: restarted")
@@ -182,9 +226,9 @@ def add(cluster_name, components, db_password=None, restart=False,
                 # Ask again rather than assume the restart did it: a node that
                 # comes back without the library is the failure this whole
                 # step exists to prevent, and it is silent otherwise.
-                still = [row for row in patroni_management.preload_report(
-                    lambda node: _executor_for(plan, node.host, executors, log),
-                    plan, preload) if row["not_loaded"]]
+                still = [row for row in
+                         _preload_report(plan, executors, log, preload)
+                         if row["not_loaded"]]
                 pending = [row["node"] for row in still]
                 for row in still:
                     warnings.append(
@@ -251,9 +295,7 @@ def add(cluster_name, components, db_password=None, restart=False,
             log.info("")
             log.info(f"  {'NODE':<12} {'IN THE DCS':<22} LOADED NOW")
             log.info(f"  {'-' * 12} {'-' * 22} {'-' * 22}")
-            for row in patroni_management.preload_report(
-                    lambda node: _executor_for(plan, node.host, executors, log),
-                    plan, preload):
+            for row in _preload_report(plan, executors, log, preload):
                 log.info(f"  {row['node']:<12} "
                          f"{','.join(row['configured']) or '(none)':<22} "
                          f"{','.join(row['loaded']) or '(none)'}")
@@ -263,8 +305,12 @@ def add(cluster_name, components, db_password=None, restart=False,
                      "the extension:")
             for name in pending:
                 node = plan.node(name)
-                log.info(f"    patronictl -c {node.config_file} restart "
-                         f"{node.scope} {name} --force")
+                if plan.uses_patroni:
+                    log.info(f"    patronictl -c {node.config_file} restart "
+                             f"{node.scope} {name} --force")
+                else:
+                    log.info(f"    ./pg_cluster_ctl.sh service restart "
+                             f"--node {name}")
             log.info("  or re-run with --restart to do it one at a time.")
         log.info(f"  The cluster now records: "
                  f"{pg_extensions.unparse(plan.pg_extensions)}")

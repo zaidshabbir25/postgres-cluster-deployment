@@ -303,6 +303,33 @@ def test_the_extension_is_created_before_its_guc_is_set():
     assert extension < guc
 
 
+def test_lolor_allows_other_sessions_in_the_create_statement():
+    """lolor refuses CREATE EXTENSION while other sessions are connected
+    (Patroni keeps some open on the leader); the setting that lifts that is
+    SET in the same statement, before CREATE, so it is the same session."""
+    plan = plan_with(pg_extensions=pg_extensions.parse("pgedge-lolor"))
+    executor = loaded()
+
+    pg_extensions.create_on_node(executor, plan, plan.node("n1"))
+
+    create = next(c for c in executor.commands
+                  if "CREATE EXTENSION IF NOT EXISTS lolor" in c)
+    assert "SET lolor.allow_other_sessions = on" in create
+    assert create.index("allow_other_sessions") < create.index("CREATE EXTENSION")
+
+
+def test_snowflake_create_has_no_allow_other_sessions_prelude():
+    """Only lolor needs it; a plain extension's CREATE is unchanged."""
+    plan = plan_with(pg_extensions=pg_extensions.parse("pgedge-snowflake"))
+    executor = loaded()
+
+    pg_extensions.create_on_node(executor, plan, plan.node("n1"))
+
+    create = next(c for c in executor.commands
+                  if "CREATE EXTENSION IF NOT EXISTS snowflake" in c)
+    assert "allow_other_sessions" not in create
+
+
 def test_a_refused_load_falls_back_to_setting_the_guc_alone(logger):
     """A packaged build may name its library something else; the GUC can still
     be recognised if that library happens to be preloaded."""

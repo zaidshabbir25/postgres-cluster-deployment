@@ -318,3 +318,58 @@ def test_the_restart_is_verified_rather_than_assumed():
 
     assert restart < recheck
     assert "restarted but still does not load" in source
+
+
+# ---------------------------------------------------------------------------
+# a cluster deployed without Patroni
+# ---------------------------------------------------------------------------
+
+
+def test_preload_without_patroni_uses_alter_system_not_patronictl():
+    """No DCS and no scopes: the library is added with ALTER SYSTEM on the
+    node, never patronictl edit-config (which would try to YAML-parse
+    postgresql.conf)."""
+    from aspects import pg_instance
+
+    plan = plan_with(ha="none")
+    # Nothing preloaded yet, so a real change is written.
+    executor = FakeExecutor({"SHOW shared_preload_libraries": (True, "spock")})
+
+    ok, value = pg_instance.apply_preload(executor, plan, plan.nodes[0],
+                                          ["lolor"])
+
+    assert ok
+    assert "spock" in value and "lolor" in value
+    alter = next(c for c in executor.commands
+                 if "ALTER SYSTEM SET shared_preload_libraries" in c)
+    # Each library its own element, never one CSV blob (spock,lolor), which
+    # Postgres would treat as a single library name and fail to start.
+    assert "spock" in alter and "lolor" in alter
+    assert "spock,lolor" not in alter
+    assert not any("patronictl" in c or "edit-config" in c
+                   for c in executor.commands)
+
+
+def test_preload_without_patroni_extends_never_replaces():
+    """lolor is appended to spock, so replication is never unloaded."""
+    from aspects import pg_instance
+
+    plan = plan_with(ha="none")
+    # Config already lists spock, written the way Postgres records a list GUC
+    # (each element double-quoted); the running server loads spock too.
+    executor = FakeExecutor({
+        "postgresql.auto.conf": (True,
+                                 'shared_preload_libraries = \'"spock"\''),
+        "SHOW shared_preload_libraries": (True, "spock"),
+    })
+
+    ok, value = pg_instance.apply_preload(executor, plan, plan.nodes[0],
+                                          ["lolor"])
+
+    assert ok and value == "spock,lolor"
+    alter = next(c for c in executor.commands
+                 if "ALTER SYSTEM SET shared_preload_libraries" in c)
+    # Shell-quoted by the time it reaches the executor, so assert on fragments:
+    # both libraries present, never the one-blob form that breaks startup.
+    assert "spock" in alter and "lolor" in alter
+    assert "spock,lolor" not in alter

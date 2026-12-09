@@ -1,4 +1,4 @@
-# postgres-cluster-deployment
+# postgres-cluster-deployment by Zaid
 
 Deploy an **n-node PostgreSQL cluster** with [Spock](https://github.com/pgEdge/spock)
 multi-master replication and [Patroni](https://patroni.readthedocs.io/) high
