@@ -466,11 +466,14 @@ def checkout(executor, spec, ref, node=None):
     """Clone one extension at a branch or tag. Returns (dir, revision)."""
     target = f"{BUILD_ROOT}/{spec.name}"
     executor.run(f"mkdir -p {BUILD_ROOT}", node=node)
-    executor.run(f"rm -rf {shlex.quote(target)}", node=node)
-    executor.run(
+    # rm and clone as one command: a transport drop retries the whole thing,
+    # and git clone refuses a target directory that a partial clone left
+    # behind, so the retry must clear it first.
+    executor.run_detached(
+        f"rm -rf {shlex.quote(target)} && "
         f"git clone --branch {shlex.quote(ref)} --depth 1 "
         f"{spec.repo} {shlex.quote(target)}",
-        node=node, message=f"clone {spec.name}@{ref}",
+        node=node, message=f"clone {spec.name}@{ref}", timeout=900,
     )
     _, revision = executor.try_run(
         f"git -C {shlex.quote(target)} rev-parse --short HEAD", node=node
@@ -506,11 +509,11 @@ def _build_pgxs(executor, spec, source_dir, bin_dir, node=None, jobs=None):
 
     executor.try_run(f"cd {shlex.quote(source_dir)} && {env} make clean",
                      node=node)
-    executor.run(
+    executor.run_detached(
         f"cd {shlex.quote(source_dir)} && {env} make {jobs_flag}",
         node=node, message=f"make {spec.name}", timeout=1800,
     )
-    executor.run(
+    executor.run_detached(
         f"cd {shlex.quote(source_dir)} && {env} make install",
         node=node, message=f"make install {spec.name}", timeout=900,
     )
@@ -556,7 +559,7 @@ def _build_tool(executor, spec, source_dir, node=None, arch=""):
     binary = spec.binary or spec.name
     installed = f"{TOOL_BIN_DIR}/{binary}"
 
-    executor.run(
+    executor.run_detached(
         f"cd {shlex.quote(source_dir)} && "
         # GOTOOLCHAIN=auto lets Go fetch the exact toolchain go.mod asks for,
         # which is how it is meant to work. Red Hat's packages default it to

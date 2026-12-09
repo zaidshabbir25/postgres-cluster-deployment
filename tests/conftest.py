@@ -65,6 +65,15 @@ class FakeExecutor:
     def try_run(self, command, user="root", timeout=None, node=None):
         return self._answer(command)
 
+    def run_detached(self, command, user="root", timeout=None, node=None,
+                     message="", poll_interval=10):
+        # The real one launches on the host and polls; the fake just records
+        # and answers like run(), so tests assert on the command as before.
+        ok, output = self._answer(command)
+        if not ok:
+            raise CommandFailed(message or command)
+        return output
+
     # --- inspection helpers -----------------------------------------
     def which(self, binary):
         return f"/usr/bin/{binary}"

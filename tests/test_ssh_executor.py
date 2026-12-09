@@ -437,3 +437,103 @@ def test_run_still_raises_because_it_is_the_strict_one():
 
     with pytest.raises(TimeoutError):
         executor.run("anything")
+
+
+def test_a_dropped_channel_exit_minus_one_reconnects_and_retries(monkeypatch):
+    """paramiko returns -1 from recv_exit_status when the channel closed with
+    no status (the connection dropped mid-command). That is a transport error,
+    not a command that failed, so exec_run must reconnect and retry rather than
+    hand back -1."""
+    import io
+
+    from aspects.ssh_executor import SSHExecutor
+
+    class Chan:
+        def __init__(self, code):
+            self._code = code
+
+        def settimeout(self, t):
+            pass
+
+        def recv_exit_status(self):
+            return self._code
+
+    class Std(io.BytesIO):
+        def __init__(self, data, chan):
+            super().__init__(data)
+            self.channel = chan
+
+    codes = iter([-1, 0])          # drop first, succeed on the retry
+
+    def exec_command(cmd, timeout=None):
+        chan = Chan(next(codes))
+        return None, Std(b"done", chan), Std(b"", chan)
+
+    class Client:
+        def exec_command(self, cmd, timeout=None):
+            return exec_command(cmd, timeout)
+
+    executor = SSHExecutor(name="h", host="10.0.0.1", username="rocky")
+    executor._client = Client()
+    executor._ensure_connected = lambda: None
+    reconnects = {"n": 0}
+
+    def fake_connect():
+        reconnects["n"] += 1
+        executor._client = Client()
+
+    executor.connect = fake_connect
+    monkeypatch.setattr("aspects.ssh_executor.time.sleep", lambda *_: None)
+
+    code, output = executor.exec_run("git clone ...")
+
+    assert code == 0 and "done" in output
+    assert reconnects["n"] == 1
+
+
+def test_run_detached_launches_then_polls_and_survives_a_drop(monkeypatch):
+    """A long command runs detached on the host; only short status checks cross
+    the wire, so a dropped channel during the work does not kill it. The poll
+    sees __running__ once, then the sentinel with exit code 0."""
+    from aspects.ssh_executor import SSHExecutor
+
+    executor = SSHExecutor(name="h", host="10.0.0.1", username="rocky")
+    monkeypatch.setattr("aspects.ssh_executor.time.sleep", lambda *_: None)
+
+    calls = []
+    # launch, then poll (running), poll (done=0), cat log, rm cleanup
+    answers = iter([
+        (0, ""),             # launch
+        (0, "__running__"),  # still building
+        (0, "0"),            # sentinel: exit 0
+        (0, "build output"),  # cat log
+        (0, ""),             # rm cleanup
+    ])
+
+    def fake_exec_run(command, user="root", timeout=None, node=None):
+        calls.append(command)
+        return next(answers)
+
+    executor.exec_run = fake_exec_run
+
+    out = executor.run_detached("make -j8", node="n1", message="make lolor")
+
+    assert out == "build output"
+    assert any("setsid" in c for c in calls)        # launched detached
+    assert sum(1 for c in calls if "__running__" in c) >= 1  # polled
+
+
+def test_run_detached_raises_on_a_nonzero_sentinel(monkeypatch):
+    from aspects.ssh_executor import CommandFailed, SSHExecutor
+
+    executor = SSHExecutor(name="h", host="10.0.0.1", username="rocky")
+    monkeypatch.setattr("aspects.ssh_executor.time.sleep", lambda *_: None)
+    answers = iter([(0, ""), (0, "2"), (0, "error text"), (0, "")])
+    executor.exec_run = lambda c, **k: next(answers)
+
+    try:
+        executor.run_detached("make", node="n1", message="make lolor")
+    except CommandFailed as exc:
+        assert "2" in str(exc) or "make lolor" in str(exc)
+    else:
+        raise AssertionError("a non-zero sentinel must raise")
