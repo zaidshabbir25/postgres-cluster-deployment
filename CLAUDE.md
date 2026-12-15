@@ -151,6 +151,22 @@ reports.
 appends the major (`pgedge-lolor_17`), Debian puts the server in the middle
 (`pgedge-postgresql-17-lolor`). ACE is version-independent: `pgedge-ace` on both.
 
+**Product remotes are overridable.** The git remotes for spock, lolor,
+snowflake and ace are not hardcoded at their use sites — they resolve through
+`aspects/repositories.py` (`repo_for(product)`), which reads
+`configuration/repository.json` and falls back to the public pgEdge URL when a
+product is absent or the file is missing. This is how a private mirror or
+`pgEdge/spock-priv` is used in place of `pgEdge/spock` without a flag. The file
+holds **URLs only** — a private remote authenticates through the host's own git
+setup (SSH deploy key or credential helper), never a token in the repo. Both the
+`git@github.com:owner/name.git` and HTTPS forms work. The zodan raw URL
+(`spock_management._spock_raw_url`) derives its `owner/name` from the configured
+Spock remote, so it follows the override too; for a private remote its anonymous
+fetch will 403, but `stage_zodan` tries the on-host source-build checkout first
+(already cloned with the host's git credentials), so the raw URL is only a
+fallback for public mirrors. Anything cloning a product must go through
+`repo_for`, never a literal URL.
+
 ## Testing model
 
 `conftest.FakeExecutor(replies)` answers by **command substring** — first match

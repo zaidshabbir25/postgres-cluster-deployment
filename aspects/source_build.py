@@ -28,7 +28,9 @@ PATRONI_VENV = "/opt/pgedge/patroni-venv"
 
 PG_SOURCE_URL = "https://ftp.postgresql.org/pub/source/v{version}/postgresql-{version}.tar.bz2"
 PG_SOURCE_INDEX = "https://ftp.postgresql.org/pub/source/"
-SPOCK_REPO = "https://github.com/pgEdge/spock.git"
+# The Spock remote is no longer a constant here: it resolves through
+# aspects/repositories.repo_for("spock"), which honours
+# configuration/repository.json (a private mirror or pgEdge/spock-priv).
 ETCD_RELEASE_URL = (
     "https://github.com/etcd-io/etcd/releases/download/v{version}/"
     "etcd-v{version}-linux-{arch}.tar.gz"
@@ -288,12 +290,14 @@ def fetch_postgres_source(executor, pg_version, node=None):
 
 def fetch_spock_source(executor, branch="main", node=None):
     """Clone Spock at a branch or tag. Returns the checkout dir."""
+    from aspects import repositories
+    spock_repo = repositories.repo_for("spock")
     spock_dir = f"{BUILD_ROOT}/spock"
     executor.run(f"mkdir -p {BUILD_ROOT}", node=node)
     executor.run(f"rm -rf {shlex.quote(spock_dir)}", node=node)
     executor.run(
         f"git clone --branch {shlex.quote(branch)} --depth 1 "
-        f"{SPOCK_REPO} {shlex.quote(spock_dir)}",
+        f"{spock_repo} {shlex.quote(spock_dir)}",
         node=node, message=f"clone spock@{branch}",
     )
     _, revision = executor.try_run(
@@ -313,12 +317,14 @@ def fetch_spock_ref(executor, ref, node=None, checkout_dir=None):
     default branch covers every form in one path, including a bare commit,
     which GitHub serves by hash.
     """
+    from aspects import repositories
+    spock_repo = repositories.repo_for("spock")
     spock_dir = checkout_dir or f"{BUILD_ROOT}/spock"
     ref = str(ref).strip()
     executor.run(f"mkdir -p {BUILD_ROOT}", node=node)
     executor.run(f"rm -rf {shlex.quote(spock_dir)}", node=node)
     executor.run(
-        f"git clone --depth 1 {SPOCK_REPO} {shlex.quote(spock_dir)}",
+        f"git clone --depth 1 {spock_repo} {shlex.quote(spock_dir)}",
         node=node, message="clone spock",
     )
     executor.run(

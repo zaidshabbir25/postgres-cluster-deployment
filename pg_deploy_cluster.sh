@@ -187,6 +187,20 @@ Cleanup
   --purge                   with --cleanup, also uninstall the pgEdge packages
                             and repository
 
+Keeping components current
+  check_updates             list every installed component whose version is
+                            behind what is now available, in a table of
+                            component / installed version / latest version.
+                            Packaged components are compared against the pgEdge
+                            repository; source-built ones against the latest
+                            release tag on their GitHub repository. Read-only.
+  <component> upgrade       install or build the newer version of one component
+                            (postgresql, spock, lolor, snowflake or ace) on
+                            every host, then print the restart and extension-
+                            update steps. Nothing is restarted for you.
+                            Both take --cluster; check_updates also takes
+                            --json and --no-refresh.
+
 Other commands
   ./pg_cluster_ctl.sh       operate a deployed cluster:
                               node    list / add / remove / command / ssh / psql
@@ -617,6 +631,34 @@ SYNC_COUNT=""
 SYNC_STRICT=false
 CLUSTER_NAME=""
 NO_PATRONI=false
+CHECK_UPDATES=false
+UPGRADE_COMPONENT=""
+UPDATE_ARGS=()
+
+# Positional update verbs: `check_updates`, and `<component> upgrade`. These are
+# commands rather than flags, so they are recognised before the flag parser and
+# consume their own (small) set of options, bypassing the deployment flags.
+if [[ "${1:-}" == "check_updates" || "${1:-}" == "check-updates" ]]; then
+  CHECK_UPDATES=true; INTERACTIVE=false; shift
+elif [[ $# -ge 2 && "${2:-}" == "upgrade" && "${1:-}" != -* ]]; then
+  UPGRADE_COMPONENT="$1"; INTERACTIVE=false; shift 2
+fi
+
+if [[ "$CHECK_UPDATES" == true || -n "$UPGRADE_COMPONENT" ]]; then
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help) usage; exit 0 ;;
+      --cluster) [[ $# -ge 2 ]] || die "--cluster needs a value"
+                 CLUSTER_NAME="$2"; shift 2 ;;
+      --inventory) [[ $# -ge 2 ]] || die "--inventory needs a value"
+                   INVENTORY="$2"; INVENTORY_EXPLICIT=true; shift 2 ;;
+      --db-password) [[ $# -ge 2 ]] || die "--db-password needs a value"
+                     UPDATE_ARGS+=("$1" "$2"); shift 2 ;;
+      --json|--no-refresh) UPDATE_ARGS+=("$1"); shift ;;
+      *) die "unknown option for an update command: $1 (try --help)" ;;
+    esac
+  done
+fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -713,6 +755,58 @@ if [[ "$LIST_TOPOLOGIES" == true ]]; then
   say "A flag after it wins, so --topology 3-node --pg-major 18 is the"
   say "3-node shape on PostgreSQL 18.${RESET}"
   exit 0
+fi
+
+if [[ "$CHECK_UPDATES" == true ]]; then
+  FACTS="$(cluster_facts "$CLUSTER_NAME")"
+  [[ -n "$FACTS" ]] || die "no deployed cluster found — deploy one before checking for updates"
+  IFS='|' read -r FACT_CLUSTER FACT_PG FACT_SPOCK FACT_ALL FACT_MODE \
+    FACT_SPOCK_MAJOR FACT_BRANCH FACT_HA <<<"$FACTS"
+
+  say ""
+  say "${BOLD}Checking for component updates — cluster '$FACT_CLUSTER'${RESET}"
+  rule
+  say "   PostgreSQL : $FACT_PG"
+  say "   Spock      : spock${FACT_SPOCK_MAJOR}"
+  say "   Install    : $FACT_MODE"
+  rule
+  say ""
+  say "${DIM}Packaged components are checked against the configured pgEdge"
+  say "repository; source-built ones against the latest release tag on their"
+  say "GitHub repository. Nothing is changed.${RESET}"
+  say ""
+
+  exec python3 -m deployment.cli check-updates \
+    --inventory "$INVENTORY" \
+    ${CLUSTER_NAME:+--cluster "$CLUSTER_NAME"} \
+    "${UPDATE_ARGS[@]+"${UPDATE_ARGS[@]}"}"
+fi
+
+if [[ -n "$UPGRADE_COMPONENT" ]]; then
+  FACTS="$(cluster_facts "$CLUSTER_NAME")"
+  [[ -n "$FACTS" ]] || die "no deployed cluster found — deploy one before upgrading a component"
+  IFS='|' read -r FACT_CLUSTER FACT_PG FACT_SPOCK FACT_ALL FACT_MODE \
+    FACT_SPOCK_MAJOR FACT_BRANCH FACT_HA <<<"$FACTS"
+
+  say ""
+  say "${BOLD}Upgrading $UPGRADE_COMPONENT on cluster '$FACT_CLUSTER'${RESET}"
+  rule
+  say "   PostgreSQL : $FACT_PG"
+  say "   Spock      : spock${FACT_SPOCK_MAJOR}"
+  say "   Install    : $FACT_MODE"
+  rule
+  say ""
+  say "${DIM}The newer version is installed or built on every host. It does not"
+  say "take effect until PostgreSQL restarts — which this does not do for you:"
+  say "the command prints the restart and extension-update steps when it is"
+  say "done.${RESET}"
+  say ""
+
+  exec python3 -m deployment.cli upgrade-component \
+    --component "$UPGRADE_COMPONENT" \
+    --inventory "$INVENTORY" \
+    ${CLUSTER_NAME:+--cluster "$CLUSTER_NAME"} \
+    "${UPDATE_ARGS[@]+"${UPDATE_ARGS[@]}"}"
 fi
 
 if [[ -n "$TOPOLOGY" ]]; then

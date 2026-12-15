@@ -23,8 +23,12 @@ from aspects.health_check.runner import Suite, extension_present
 
 class SnowflakeSuite(Suite):
     name = "snowflake"
-    repo = "https://github.com/pgEdge/snowflake.git"
     requires = {"git": "to fetch the suite", "python3": "to run the harness"}
+
+    @property
+    def repo(self):
+        from aspects import repositories
+        return repositories.repo_for("snowflake")
 
     def shim_dir(self):
         """The pgEdge-shaped tree the harness expects to find psql under."""

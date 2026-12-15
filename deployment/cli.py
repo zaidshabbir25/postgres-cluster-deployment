@@ -33,9 +33,10 @@ from aspects import (health, inventory, patroni_management, pg_extensions,
 from aspects.health_check import runner as regression
 from aspects.logging_setup import RunLogger, new_run_id
 from aspects.ssh_executor import build_executor
-from deployment import (add_component, add_standby, cleanup, deploy_cluster,
-                        health_check, ops_cli, pr_validation, server_logging,
-                        topology)
+from deployment import (add_component, add_standby, cleanup,
+                        component_updates as component_updates_driver,
+                        deploy_cluster, health_check, ops_cli, pr_validation,
+                        server_logging, topology)
 from reports import report_generator
 
 EXIT_OK = 0
@@ -644,6 +645,45 @@ def cmd_cleanup(args):
     return EXIT_OK if result["outcome"] == "succeeded" else EXIT_FAIL
 
 
+def cmd_check_updates(args):
+    """Report which installed components have a newer version available."""
+    cluster = args.cluster or state.latest_cluster()
+    if not cluster:
+        print("No deployed clusters found.", file=sys.stderr)
+        return EXIT_FAIL
+
+    result = component_updates_driver.check(
+        cluster_name=cluster, db_password=args.db_password,
+        inventory_path=args.inventory, refresh=not args.no_refresh,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(component_updates_driver.format_updates(result))
+    return EXIT_OK if result["ok"] else EXIT_FAIL
+
+
+def cmd_upgrade_component(args):
+    """Install or build the newer version of one component on every host."""
+    cluster = args.cluster or state.latest_cluster()
+    if not cluster:
+        print("No deployed clusters found.", file=sys.stderr)
+        return EXIT_FAIL
+
+    result = component_updates_driver.upgrade(
+        cluster_name=cluster, component_key=args.component,
+        db_password=args.db_password, inventory_path=args.inventory,
+    )
+    print(f"\nLogs: {result.get('log_dir')}")
+    if result["outcome"] == "failed":
+        print(f"Failed: {result.get('failure')}", file=sys.stderr)
+        return EXIT_FAIL
+    print(f"\n{result['component']} upgrade {result['outcome']}.")
+    for line in result.get("next_steps", []):
+        print(f"  {line}")
+    return EXIT_OK
+
+
 def cmd_list(args):
     clusters = state.list_clusters()
     if not clusters:
@@ -924,6 +964,27 @@ def build_parser():
     # --- list ---------------------------------------------------------
     listing = subparsers.add_parser("list", help="list deployed clusters")
     listing.set_defaults(func=cmd_list)
+
+    # --- check-updates ------------------------------------------------
+    checkups = subparsers.add_parser(
+        "check-updates",
+        help="which installed components have a newer version available")
+    add_common(checkups)
+    checkups.add_argument("--no-refresh", action="store_true",
+                          help="skip the package-index refresh (faster, may be "
+                               "stale)")
+    checkups.add_argument("--json", action="store_true",
+                          help="machine-readable output")
+    checkups.set_defaults(func=cmd_check_updates)
+
+    # --- upgrade-component --------------------------------------------
+    upgrading = subparsers.add_parser(
+        "upgrade-component",
+        help="install or build the newer version of one component")
+    add_common(upgrading)
+    upgrading.add_argument("--component", required=True,
+                           help="postgresql, spock, lolor, snowflake or ace")
+    upgrading.set_defaults(func=cmd_upgrade_component)
 
     # --- day-two operations groups ------------------------------------
     # node / spock / db / service / package / app / diff

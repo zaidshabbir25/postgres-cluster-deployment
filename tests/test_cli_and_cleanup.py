@@ -158,6 +158,8 @@ def test_wipe_hosts_removes_every_patroni_unit_it_finds(monkeypatch, tmp_path):
 
     executor = FakeExecutor({
         "list-unit-files": (True, "patroni-n1.service\npatroni-n2s1.service\n"),
+        # The post-cleanup check confirms the host is clean (sentinel, no paths).
+        "__checked__": (True, "__checked__"),
     })
     monkeypatch.setattr(cleanup, "build_executor", lambda *a, **k: executor)
     monkeypatch.setattr(cleanup.state, "list_clusters", lambda: [])
@@ -196,7 +198,7 @@ def test_wipe_hosts_forgets_state_describing_only_those_hosts(monkeypatch):
     plan = ClusterPlan(cluster_name="pgedge", hosts=[host])
     deleted = []
     monkeypatch.setattr(cleanup, "build_executor",
-                        lambda *a, **k: FakeExecutor())
+                        lambda *a, **k: FakeExecutor({"__checked__": (True, "__checked__")}))
     monkeypatch.setattr(cleanup.state, "list_clusters", lambda: ["pgedge"])
     monkeypatch.setattr(cleanup.state, "load", lambda name: (plan, {}))
     monkeypatch.setattr(cleanup.state, "delete", lambda name: deleted.append(name))
@@ -215,13 +217,61 @@ def test_wipe_hosts_keeps_state_that_spans_other_hosts(monkeypatch):
     elsewhere = Host(name="b", address="10.0.1.12")
     plan = ClusterPlan(cluster_name="pgedge", hosts=[here, elsewhere])
     deleted = []
-    monkeypatch.setattr(cleanup, "build_executor", lambda *a, **k: FakeExecutor())
+    monkeypatch.setattr(cleanup, "build_executor",
+                        lambda *a, **k: FakeExecutor({"__checked__": (True, "__checked__")}))
     monkeypatch.setattr(cleanup.state, "list_clusters", lambda: ["pgedge"])
     monkeypatch.setattr(cleanup.state, "load", lambda name: (plan, {}))
     monkeypatch.setattr(cleanup.state, "delete", lambda name: deleted.append(name))
 
     cleanup.wipe_hosts([here])
 
+    assert deleted == []
+
+
+def test_wipe_hosts_keeps_state_when_a_removal_did_not_complete(monkeypatch):
+    """A `rm -rf` whose reply the transport lost may never have run. The host
+    is not called clean and its state — the only record it holds data — stays."""
+    from conftest import FakeExecutor
+    from aspects.cluster_model import ClusterPlan, Host
+
+    host = Host(name="local", address="localhost", local=True)
+    plan = ClusterPlan(cluster_name="pgedge", hosts=[host])
+    deleted = []
+    # The verification runs but finds the data root still present.
+    executor = FakeExecutor({"__checked__": (True, "/var/lib/pgedge\n__checked__")})
+    monkeypatch.setattr(cleanup, "build_executor", lambda *a, **k: executor)
+    monkeypatch.setattr(cleanup.state, "list_clusters", lambda: ["pgedge"])
+    monkeypatch.setattr(cleanup.state, "load", lambda name: (plan, {}))
+    monkeypatch.setattr(cleanup.state, "delete", lambda name: deleted.append(name))
+
+    result = cleanup.wipe_hosts([host], data_root="/var/lib/pgedge")
+
+    assert result["outcome"] == "failed"
+    assert "local" in result["unreachable"]
+    assert "still present" in result["unreachable"]["local"]
+    assert deleted == []
+
+
+def test_wipe_hosts_keeps_state_when_the_check_reply_is_lost(monkeypatch):
+    """If the verification itself cannot complete, the host is unknown, not
+    clean: state is kept rather than deleting the record of unremoved data."""
+    from conftest import FakeExecutor
+    from aspects.cluster_model import ClusterPlan, Host
+
+    host = Host(name="local", address="localhost", local=True)
+    plan = ClusterPlan(cluster_name="pgedge", hosts=[host])
+    deleted = []
+    # The check's own reply is lost: not ok, and no sentinel.
+    executor = FakeExecutor({"__checked__": (False, "")})
+    monkeypatch.setattr(cleanup, "build_executor", lambda *a, **k: executor)
+    monkeypatch.setattr(cleanup.state, "list_clusters", lambda: ["pgedge"])
+    monkeypatch.setattr(cleanup.state, "load", lambda name: (plan, {}))
+    monkeypatch.setattr(cleanup.state, "delete", lambda name: deleted.append(name))
+
+    result = cleanup.wipe_hosts([host], data_root="/var/lib/pgedge")
+
+    assert result["outcome"] == "failed"
+    assert "could not confirm" in result["unreachable"]["local"]
     assert deleted == []
 
 
@@ -296,7 +346,8 @@ def test_a_host_that_wedges_mid_scrub_does_not_stop_the_rest(monkeypatch, tmp_pa
     made = {}
 
     def build(config, run_logger=None):
-        executor = (Wedged() if config["name"] == "bad" else FakeExecutor())
+        executor = (Wedged() if config["name"] == "bad"
+                    else FakeExecutor({"__checked__": (True, "__checked__")}))
         made[config["name"]] = executor
         return executor
 

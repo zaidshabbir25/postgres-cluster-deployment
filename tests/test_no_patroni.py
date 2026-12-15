@@ -249,6 +249,49 @@ def test_stop_reports_failure_when_the_server_is_still_up():
     assert not ok
 
 
+def test_restart_reports_success_when_a_lost_reply_left_the_server_up():
+    """pg_ctl restart can lose its exit status to a flaky transport while the
+    server is in fact up; the end state, not the exit code, is the truth."""
+    plan = plan_without_patroni()
+    node = plan.node("n1")
+    executor = FakeExecutor({"-w restart": (False, ""),
+                             " status": (True, "server running"),
+                             "pg_isready": (True, "accepting connections")})
+
+    ok, message = cluster_services.restart(executor, plan, node, "postgres")
+
+    assert ok, message
+    # It did not try to start a server that was already up.
+    assert not any("-w start" in c for c in executor.commands)
+
+
+def test_restart_starts_the_node_when_the_restart_died_with_it_down():
+    """A restart that stops the old postmaster then loses its reply can leave
+    the node down; restart must bring it back, not report it offline."""
+    plan = plan_without_patroni()
+    node = plan.node("n1")
+    executor = FakeExecutor({"-w restart": (False, ""),
+                             " status": (False, ""),
+                             "pg_isready": (True, "")})
+
+    ok, message = cluster_services.restart(executor, plan, node, "postgres")
+
+    assert ok, message
+    assert any("-w start" in c for c in executor.commands)
+
+
+def test_restart_reports_failure_when_the_node_does_not_come_back():
+    plan = plan_without_patroni()
+    node = plan.node("n1")
+    executor = FakeExecutor({"-w restart": (False, "boom"),
+                             " status": (False, ""),
+                             "pg_isready": (False, "")})
+
+    ok, message = cluster_services.restart(executor, plan, node, "postgres")
+
+    assert not ok and "did not come back" in message
+
+
 def test_switchover_and_enable_have_nothing_to_do():
     plan = plan_without_patroni()
     node = plan.node("n1")

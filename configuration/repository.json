@@ -1,0 +1,21 @@
+{
+  "_comment": [
+    "Git remotes for the pgEdge products this tool clones and builds.",
+    "Edit a value to point the tool at a different remote: a private mirror,",
+    "a fork, or pgEdge/spock-priv in place of pgEdge/spock. A product left out,",
+    "or set to an empty string, uses its built-in default.",
+    "",
+    "URLs only. Authentication for a private remote is the host's own git",
+    "setup (an SSH deploy key, or a credential helper) -- never put a token",
+    "here. Use the SSH form git@github.com:pgEdge/<repo>.git when the host",
+    "authenticates with a deploy key.",
+    "",
+    "Defaults: spock/lolor/snowflake/ace -> https://github.com/pgEdge/<name>.git"
+  ],
+  "repositories": {
+    "spock": "https://github.com/pgEdge/spock-priv.git",
+    "lolor": "https://github.com/pgEdge/lolor.git",
+    "snowflake": "https://github.com/pgEdge/snowflake.git",
+    "ace": "https://github.com/pgEdge/ace.git"
+  }
+}

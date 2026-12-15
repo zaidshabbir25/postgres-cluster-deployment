@@ -25,9 +25,13 @@ from aspects.health_check.runner import Suite
 
 class AceIntegrationSuite(Suite):
     name = "ace-integration"
-    repo = "https://github.com/pgEdge/ace.git"
     targets_cluster = False
     scope = "containers it started itself"
+
+    @property
+    def repo(self):
+        from aspects import repositories
+        return repositories.repo_for("ace")
     requires = {
         "git": "to fetch the suite",
         "go": "the tests are Go; 1.26 or newer",

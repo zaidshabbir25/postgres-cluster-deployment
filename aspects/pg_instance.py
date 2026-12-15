@@ -175,13 +175,41 @@ def stop(executor, plan, node, mode="fast"):
 
 
 def restart(executor, plan, node):
-    """Returns (ok, output)."""
+    """Restart the postmaster, recovering across a flaky transport. (ok, output).
+
+    A restart is a stop then a start, and `pg_ctl ... restart` is a single
+    command whose exit status the SSH channel may never deliver: a drop leaves
+    pg_ctl's result unknown and the postmaster in one of three states —
+    restarted, still up (the restart never landed), or stopped partway through
+    with nothing to bring it back. As with `stop`, the end state is the truth,
+    not the exit code. So when the attempt does not report success, we judge by
+    whether the node is up and accepting connections, and if the restart died
+    with the postmaster down we start it ourselves before giving up — a lost
+    reply must not be reported as a failure that also took the node offline.
+    """
     ok, output = executor.try_run(
         f"{_pg_ctl(node)} -o '-p {node.pg_port}' "
         f"-l {shlex.quote(node.data_dir)}/{STARTUP_LOG} -m fast -w restart",
         user=plan.db_user, node=node.name, timeout=600,
     )
-    return ok, output.strip() or f"PostgreSQL restarted on {node.name}"
+    if ok:
+        return True, output.strip() or f"PostgreSQL restarted on {node.name}"
+
+    # pg_ctl failed or the transport lost its reply. Confirm the real state.
+    detail = (output or "").strip()
+    if not is_running(executor, plan, node):
+        # The restart stopped the old postmaster but never started the new one;
+        # bring it back the way `start` would rather than leaving it down.
+        pg_server_management.start_server(
+            executor, node.bin_dir, node.data_dir, node.pg_port, plan.db_user,
+            node=node.name,
+        )
+    ready, why = wait_for_primary(executor, plan, node)
+    if ready:
+        note = f" (pg_ctl's reply was lost: {detail})" if detail else ""
+        return True, f"PostgreSQL is up on {node.name} after restart{note}"
+    return False, (f"PostgreSQL on {node.name} did not come back after a "
+                   f"restart: {why}" + (f" ({detail})" if detail else ""))
 
 
 def reload(executor, plan, node):

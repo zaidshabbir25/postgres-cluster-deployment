@@ -839,8 +839,10 @@ def test_everything_else_is_still_created_after_the_join():
 
 
 def test_a_source_replicating_lolor_tables_makes_it_required():
-    """spock.tables with a set_name is what zodan itself counts."""
-    plan = plan_with()
+    """spock.tables with a set_name is what zodan itself counts. Only main
+    (spock60+) asks for the extension before the join, so this is a spock60
+    cluster."""
+    plan = plan_with(spock_major="60")
     executor = loaded(**{
         "FROM pg_extension WHERE extname": (True, "1\n"),
         "FROM spock.tables WHERE nspname": (True, "2\n"),
@@ -852,8 +854,25 @@ def test_a_source_replicating_lolor_tables_makes_it_required():
 
 
 def test_a_source_without_lolor_requires_nothing_before_the_join():
-    plan = plan_with()
+    plan = plan_with(spock_major="60")
     executor = loaded(**{"FROM pg_extension WHERE extname": (True, "")})
+
+    assert pg_extensions.required_before_join(executor, plan,
+                                              plan.node("n1")) == []
+
+
+def test_v5_stable_creates_lolor_after_the_join_not_before():
+    """A spock50 cluster runs the v5_STABLE zodan, whose add_node *refuses* a
+    joiner that already carries lolor ("Database ... has the lolor extension
+    installed or remaining lolor data"). So nothing is required before the
+    join there, even when the source is replicating lolor's tables -- the
+    extension is created afterwards, like a fresh deployment does. Regression
+    for an add-node that created lolor first and was rejected by zodan."""
+    plan = plan_with(spock_major="50")
+    executor = loaded(**{
+        "FROM pg_extension WHERE extname": (True, "1\n"),
+        "FROM spock.tables WHERE nspname": (True, "2\n"),
+    })
 
     assert pg_extensions.required_before_join(executor, plan,
                                               plan.node("n1")) == []

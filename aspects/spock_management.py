@@ -54,6 +54,25 @@ ZODREMOVE_BY_SPOCK_MAJOR = {
     "50": "zodremove-504.sql",
 }
 
+
+def _spock_raw_url(repo_path):
+    """A raw.githubusercontent URL template ({branch} unfilled) for a file in
+    the configured Spock repository.
+
+    Built from the Spock remote in configuration/repository.json, so a mirror
+    or pgEdge/spock-priv is read from its own raw host rather than always
+    pgEdge/spock. A remote that is not on GitHub has no raw mirror of this
+    shape, so we fall back to pgEdge/spock. A private remote's raw URL needs
+    auth and will not fetch anonymously -- but stage_zodan tries the on-host
+    source-build checkout first, which a private build has already cloned with
+    the host's own git credentials, so this network fallback matters only for a
+    public mirror.
+    """
+    from aspects import repositories
+    owner = (repositories.owner_repo(repositories.repo_for("spock"))
+             or "pgEdge/spock")
+    return f"https://raw.githubusercontent.com/{owner}/{{branch}}/{repo_path}"
+
 # Extensions every Spock node needs. dblink is not optional: zodan's procedures
 # reach across nodes through it.
 REQUIRED_EXTENSIONS = ("spock", "dblink")
@@ -264,8 +283,8 @@ def stage_zodan(executor, plan, node, branch, run_logger=None):
 
     if not pinned:
         remote, origin = _stage_repo_script(
-            executor, plan, node, branch, ZODAN_REPO_PATH, ZODAN_RAW_URL,
-            "zodan", run_logger=None,
+            executor, plan, node, branch, ZODAN_REPO_PATH,
+            _spock_raw_url(ZODAN_REPO_PATH), "zodan", run_logger=None,
         )
         if remote:
             return remote, origin
@@ -298,8 +317,8 @@ def stage_zodremove(executor, plan, node, branch, run_logger=None):
     spock_major = str(getattr(node, "spock_major", "") or plan.spock_major)
 
     remote, origin = _stage_repo_script(
-        executor, plan, node, branch, ZODREMOVE_REPO_PATH, ZODREMOVE_RAW_URL,
-        "zodremove", run_logger=None,
+        executor, plan, node, branch, ZODREMOVE_REPO_PATH,
+        _spock_raw_url(ZODREMOVE_REPO_PATH), "zodremove", run_logger=None,
     )
     if remote:
         return remote, origin

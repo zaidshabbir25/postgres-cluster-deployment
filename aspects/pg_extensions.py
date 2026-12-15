@@ -260,11 +260,13 @@ def unparse(selections):
 
 def describe(selections):
     """One line per selection, for a plan preview or a report."""
+    from aspects import repositories
     lines = []
     for item in selections:
         spec = CATALOG[item["name"]]
         if item["mode"] == MODE_SOURCE:
-            origin = f"built from {spec.repo.rsplit('/', 1)[-1]}@{item['ref']}"
+            repo = repositories.repo_for(spec.name)
+            origin = f"built from {repo.rsplit('/', 1)[-1]}@{item['ref']}"
         else:
             origin = "from the pgEdge packages"
         lines.append(f"{spec.name}: {origin} — {spec.summary}")
@@ -348,7 +350,24 @@ def required_before_join(executor, plan, source, selections=None):
 
     Decided from the source, not from the plan: what matters is whether the
     source is replicating those tables, which is exactly what zodan looks at.
+
+    zodan's prerequisite check reversed direction between Spock majors, so this
+    is gated on the cluster's. The v5_STABLE script (spock50) *refuses* a
+    joiner whose database already carries lolor -- "Database ... has the lolor
+    extension installed or remaining lolor data" -- so there every optional
+    extension is created only after the cross-wire, exactly as a fresh
+    deployment does (see deploy_cluster.py and the ordering invariant in
+    CLAUDE.md). main (spock60+) wants it the other way, asking for CREATE
+    EXTENSION lolor on the new node *before* the join. Only the latter needs
+    anything created here; for spock50 this returns nothing and the extension
+    is created afterwards by step 6b.
     """
+    try:
+        major = int(str(plan.spock_major))
+    except (TypeError, ValueError):
+        major = 0
+    if major < 60:
+        return []
     selections = selections if selections is not None else selections_of(plan)
     known = {item["name"]: item for item in selections}
     needed = []
@@ -464,6 +483,8 @@ def install_packages(executor, family, selections, pg_major, node=None,
 
 def checkout(executor, spec, ref, node=None):
     """Clone one extension at a branch or tag. Returns (dir, revision)."""
+    from aspects import repositories
+    repo = repositories.repo_for(spec.name)
     target = f"{BUILD_ROOT}/{spec.name}"
     executor.run(f"mkdir -p {BUILD_ROOT}", node=node)
     # rm and clone as one command: a transport drop retries the whole thing,
@@ -472,7 +493,7 @@ def checkout(executor, spec, ref, node=None):
     executor.run_detached(
         f"rm -rf {shlex.quote(target)} && "
         f"git clone --branch {shlex.quote(ref)} --depth 1 "
-        f"{spec.repo} {shlex.quote(target)}",
+        f"{repo} {shlex.quote(target)}",
         node=node, message=f"clone {spec.name}@{ref}", timeout=900,
     )
     _, revision = executor.try_run(

@@ -25,9 +25,13 @@ from aspects.health_check.runner import PgRegressSuite
 
 class LolorUpstreamSuite(PgRegressSuite):
     name = "lolor-upstream"
-    repo = "https://github.com/pgEdge/lolor.git"
     scope = ("a scratch instance on the host, with the lolor library the "
              "nodes run")
+
+    @property
+    def repo(self):
+        from aspects import repositories
+        return repositories.repo_for("lolor")
 
     def missing_requirements(self, executor, plan, node):
         missing = super().missing_requirements(executor, plan, node)
