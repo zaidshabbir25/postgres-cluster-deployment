@@ -53,6 +53,17 @@ def test_a_bare_top_level_map_and_a_comment_header_both_load(tmp_path):
         "https://example.com/ace.git"
 
 
+def test_postgis_is_a_known_overridable_product(tmp_path):
+    assert "postgis" in repositories.DEFAULTS
+    # default is upstream PostGIS
+    assert "postgis/postgis" in repositories.repo_for("postgis", path=tmp_path / "x")
+    # and a mirror can stand in
+    path = _write(tmp_path, {"repositories": {
+        "postgis": "https://example.com/postgis.git"}})
+    assert repositories.repo_for("postgis", path=path) == \
+        "https://example.com/postgis.git"
+
+
 def test_unknown_product_in_file_is_refused(tmp_path):
     path = _write(tmp_path, {"repositories": {"postgres": "x"}})
     with pytest.raises(repositories.RepositoryError):

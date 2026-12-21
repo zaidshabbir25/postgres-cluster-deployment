@@ -201,7 +201,12 @@ def extension_rows(plan, family, prefix, channel):
         from_source = item["mode"] == pg_extensions.MODE_SOURCE
 
         if from_source:
-            version = f"{item.get('ref') or spec.default_ref} (branch or tag)"
+            if item.get("ref"):
+                version = f"{item['ref']} (branch or tag)"
+            elif spec.version_series:
+                version = f"newest {spec.version_series}.x (tag)"
+            else:
+                version = f"{spec.default_ref} (branch or tag)"
             origin = _short(repositories.repo_for(spec.name))
         else:
             version = "channel decides"

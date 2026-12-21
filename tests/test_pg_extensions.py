@@ -479,6 +479,137 @@ def test_building_ace_uses_go_and_installs_the_binary_on_path():
     assert not any("USE_PGXS" in c or "pg_config" in c for c in executor.commands)
 
 
+# ---------------------------------------------------------------------------
+# postgis: upstream, autotools, pinned to the 3.6 series
+# ---------------------------------------------------------------------------
+
+LS_REMOTE_POSTGIS = (
+    "a1\trefs/tags/3.5.3\n"
+    "b2\trefs/tags/3.6.0\n"
+    "c3\trefs/tags/3.6.1\n"
+    "d4\trefs/tags/3.6.2rc1\n"     # a pre-release of a newer patch — must lose
+    "e5\trefs/tags/3.7.0\n"
+)
+
+
+def test_postgis_is_named_plainly_not_pgedge_prefixed():
+    assert "postgis" in pg_extensions.known_names()
+    assert "pgedge-postgis" not in pg_extensions.known_names()
+    # but either spelling still parses
+    assert pg_extensions.parse("postgis")[0]["name"] == "postgis"
+    assert pg_extensions.parse("pgedge-postgis")[0]["name"] == "postgis"
+
+
+def test_postgis_package_names_per_family():
+    spec = pg_extensions.CATALOG["postgis"]
+    assert spec.package("rhel", "17") == "postgis36_17"
+    assert spec.package("deb", "17") == "postgresql-17-postgis-3"
+
+
+def test_postgis_source_entry_carries_no_fixed_ref():
+    """It is pinned to a series, not a branch: the tag is resolved at build."""
+    assert pg_extensions.parse("postgis:source") == [
+        {"name": "postgis", "mode": "source", "ref": ""}
+    ]
+
+
+def test_postgis_resolves_the_newest_stable_3_6_tag():
+    executor = FakeExecutor(replies={"git ls-remote": (True, LS_REMOTE_POSTGIS)})
+    spec = pg_extensions.CATALOG["postgis"]
+
+    ref = pg_extensions.resolve_source_ref(executor, spec, "")
+
+    assert ref == "3.6.1"      # not 3.5.3, not 3.7.0, not the 3.6.2 rc
+
+
+def test_postgis_honours_an_explicit_in_series_ref_but_refuses_an_outside_one():
+    executor = FakeExecutor(replies={"git ls-remote": (True, LS_REMOTE_POSTGIS)})
+    spec = pg_extensions.CATALOG["postgis"]
+
+    assert pg_extensions.resolve_source_ref(executor, spec, "3.6.0") == "3.6.0"
+    with pytest.raises(ValueError, match="3.6.x series"):
+        pg_extensions.resolve_source_ref(executor, spec, "3.7.0")
+
+
+def test_postgis_source_build_uses_autotools_and_the_geo_deps():
+    plan = plan_with(deploy_mode="source")
+    executor = FakeExecutor(replies={
+        "pg_config --sharedir": (True, "/usr/share/pg"),
+        "git ls-remote": (True, LS_REMOTE_POSTGIS),
+    })
+    selections = pg_extensions.parse("postgis:source")
+
+    pg_extensions.build_on_host(executor, plan, plan.hosts[0], selections)
+
+    # autotools, not PGXS
+    assert any("./autogen.sh" in c for c in executor.commands)
+    assert any("./configure" in c and "--with-pgconfig=" in c
+               for c in executor.commands)
+    assert not any("USE_PGXS" in c for c in executor.commands)
+    # GEOS/PROJ/GDAL dev packages were installed (rhel host)
+    assert any("geos-devel" in c for c in executor.commands)
+    assert any("gdal-devel" in c for c in executor.commands)
+    assert any("proj-devel" in c for c in executor.commands)
+    # the resolved 3.6.x tag is what got cloned
+    assert executor.ran("git clone --branch 3.6.1 --depth 1 "
+                        "https://github.com/postgis/postgis.git")
+
+
+def test_postgis_missing_geo_dep_fails_loudly_with_an_epel_hint():
+    """A missing GEOS/PROJ/GDAL -devel should stop here, naming the package and
+    pointing at EPEL/CRB — not surface 20 minutes later from ./configure."""
+    plan = plan_with(deploy_mode="source")
+    executor = FakeExecutor(replies={
+        "pg_config --sharedir": (True, "/usr/share/pg"),
+        "git ls-remote": (True, LS_REMOTE_POSTGIS),
+        "install -y geos-devel": (False, "No match for argument: geos-devel"),
+    })
+    selections = pg_extensions.parse("postgis:source")
+
+    with pytest.raises(RuntimeError, match="epel-release"):
+        pg_extensions.build_on_host(executor, plan, plan.hosts[0], selections)
+
+    # it failed before cloning/building postgis
+    assert not any("git clone --branch 3.6" in c for c in executor.commands)
+
+
+def test_a_failed_optional_extension_is_skipped_and_the_deploy_continues():
+    """A build/install failure in one add-on drops just that add-on from the
+    plan; the others stay and the deployment is free to carry on to
+    cross-wiring."""
+    from deployment import deploy_cluster
+    from tests.conftest import RecordingLogger
+
+    plan = plan_with(deploy_mode="source")
+    plan.pg_extensions = pg_extensions.parse("pgedge-lolor:source,postgis:source")
+
+    # lolor builds fine; postgis fails because a geo -devel package will not
+    # install (the pgEdge repo stream error in the real log, here a bad dep).
+    fake = FakeExecutor(replies={
+        "pg_config --sharedir": (True, "/usr/share/pg"),
+        "git ls-remote": (True, LS_REMOTE_POSTGIS),
+        "install -y geos-devel": (False, "No match for argument: geos-devel"),
+    })
+    deployer = deploy_cluster.ClusterDeployer(plan, run_logger=RecordingLogger())
+    deployer.executors["h0"] = fake      # skip connect()
+
+    summary = deployer.step_pg_extensions()      # must NOT raise
+
+    # postgis dropped, lolor kept — downstream create/replicate will skip it
+    assert [item["name"] for item in plan.pg_extensions] == ["lolor"]
+    assert "postgis" in deployer.results["pg_extensions_skipped"]
+    assert any("postgis" in w and "skipped" in w for w in deployer.warnings)
+    assert "lolor" in summary and "skipped" in summary and "postgis" in summary
+
+
+def test_postgis_needs_no_node_identity_and_no_preload():
+    spec = pg_extensions.CATALOG["postgis"]
+    assert spec.guc == ""
+    assert spec.preload is False
+    assert pg_extensions.preload_libraries(
+        pg_extensions.parse("postgis")) == []
+
+
 def test_a_host_with_a_new_enough_go_keeps_it():
     executor = FakeExecutor(replies={"go version": (True, "go version go1.27.0 linux/amd64")})
 
@@ -839,12 +970,12 @@ def test_everything_else_is_still_created_after_the_join():
 
 
 def test_a_source_replicating_lolor_tables_makes_it_required():
-    """spock.tables with a set_name is what zodan itself counts. Only main
-    (spock60+) asks for the extension before the join, so this is a spock60
-    cluster."""
+    """spock.tables with a set_name is what zodan itself counts. Spock >= 5.1
+    (here a 6.0.0 source) asks for the extension before the join."""
     plan = plan_with(spock_major="60")
     executor = loaded(**{
-        "FROM pg_extension WHERE extname": (True, "1\n"),
+        "extversion FROM pg_extension": (True, "6.0.0\n"),
+        "SELECT 1 FROM pg_extension": (True, "1\n"),
         "FROM spock.tables WHERE nspname": (True, "2\n"),
     })
 
@@ -855,27 +986,113 @@ def test_a_source_replicating_lolor_tables_makes_it_required():
 
 def test_a_source_without_lolor_requires_nothing_before_the_join():
     plan = plan_with(spock_major="60")
-    executor = loaded(**{"FROM pg_extension WHERE extname": (True, "")})
+    executor = loaded(**{
+        "extversion FROM pg_extension": (True, "6.0.0\n"),
+        "SELECT 1 FROM pg_extension": (True, ""),
+    })
 
     assert pg_extensions.required_before_join(executor, plan,
                                               plan.node("n1")) == []
 
 
-def test_v5_stable_creates_lolor_after_the_join_not_before():
-    """A spock50 cluster runs the v5_STABLE zodan, whose add_node *refuses* a
-    joiner that already carries lolor ("Database ... has the lolor extension
-    installed or remaining lolor data"). So nothing is required before the
-    join there, even when the source is replicating lolor's tables -- the
-    extension is created afterwards, like a fresh deployment does. Regression
-    for an add-node that created lolor first and was rejected by zodan."""
+def test_spock_5_0_creates_lolor_after_the_join_not_before():
+    """Spock 5.0.x's zodan *refuses* a joiner that already carries lolor
+    ("Database ... has the lolor extension installed or remaining lolor
+    data"). So nothing is required before the join there, even when the source
+    is replicating lolor's tables -- the extension is created afterwards, like
+    a fresh deployment does. Regression for an add-node that created lolor
+    first and was rejected by zodan."""
     plan = plan_with(spock_major="50")
     executor = loaded(**{
-        "FROM pg_extension WHERE extname": (True, "1\n"),
+        "extversion FROM pg_extension": (True, "5.0.15\n"),
+        "SELECT 1 FROM pg_extension": (True, "1\n"),
         "FROM spock.tables WHERE nspname": (True, "2\n"),
     })
 
     assert pg_extensions.required_before_join(executor, plan,
                                               plan.node("n1")) == []
+
+
+def test_spock_5_1_requires_lolor_before_the_join_despite_a_spock50_label():
+    """Spock 5.1.0 reversed 5.0's rule: its structure synchronization can no
+    longer create lolor, so zodan now *requires* CREATE EXTENSION lolor on the
+    new node before the join ("This version of lolor cannot be created by the
+    structure synchronization"). The cluster is still labelled spock50, so the
+    decision must come from the live version, not the label.
+    Regression for an add-node that left lolor until after the cross-wire on a
+    5.1.0 cluster and was rejected by zodan's prerequisite check."""
+    plan = plan_with(spock_major="50")
+    executor = loaded(**{
+        "extversion FROM pg_extension": (True, "5.1.0\n"),
+        "SELECT 1 FROM pg_extension": (True, "1\n"),
+        "FROM spock.tables WHERE nspname": (True, "2\n"),
+    })
+
+    needed = pg_extensions.required_before_join(executor, plan, plan.node("n1"))
+
+    assert [item["name"] for item in needed] == ["lolor"]
+
+
+def test_a_5_1_joiner_onto_a_5_0_source_needs_lolor_before_the_join():
+    """The direction comes from the *joining* node, not the source. A 5.1.0
+    node joining a 5.0.15 source (lolor replicating) must get CREATE EXTENSION
+    lolor before the cross-wire, because `spock.add_node` runs on the joiner
+    and it is the joiner's 5.1.0 zodan that refuses otherwise ("Please run
+    CREATE EXTENSION lolor on the new node first"). The source's 5.0.15 alone
+    would have said "after" -- and did, which is the bug this is a regression
+    for. Mirrors the 2-node pg16/spock5.0.15 cluster + pg17/spock5.1.0 n3."""
+    plan = plan_with(spock_major="50")
+    # The source (n1) runs 5.0.15 and is replicating lolor's tables.
+    source_executor = loaded(**{
+        "extversion FROM pg_extension": (True, "5.0.15\n"),
+        "SELECT 1 FROM pg_extension": (True, "1\n"),
+        "FROM spock.tables WHERE nspname": (True, "2\n"),
+    })
+    # The joiner (n3) runs 5.1.0 -- spock is created on it before the join.
+    joiner_executor = loaded(**{
+        "extversion FROM pg_extension": (True, "5.1.0\n"),
+    })
+
+    needed = pg_extensions.required_before_join(
+        source_executor, plan, plan.node("n1"),
+        joiner_executor, plan.node("n2"))
+
+    assert [item["name"] for item in needed] == ["lolor"]
+
+
+def test_a_5_0_joiner_onto_a_5_1_source_creates_lolor_after_the_join():
+    """The reverse mixed case: a 5.0.x joiner's zodan *refuses* a joiner that
+    already carries lolor, so even against a 5.1.0 source nothing is required
+    before the join -- lolor is created afterwards. The joiner's version, not
+    the source's, decides."""
+    plan = plan_with(spock_major="50")
+    source_executor = loaded(**{
+        "extversion FROM pg_extension": (True, "5.1.0\n"),
+        "SELECT 1 FROM pg_extension": (True, "1\n"),
+        "FROM spock.tables WHERE nspname": (True, "2\n"),
+    })
+    joiner_executor = loaded(**{
+        "extversion FROM pg_extension": (True, "5.0.15\n"),
+    })
+
+    assert pg_extensions.required_before_join(
+        source_executor, plan, plan.node("n1"),
+        joiner_executor, plan.node("n2")) == []
+
+
+def test_an_unreadable_spock_version_falls_back_to_the_major_label():
+    """When the live version cannot be read, the coarse spock_major label
+    decides: 60+ wants lolor before the join, 50 keeps the 5.0.x behaviour."""
+    before = plan_with(spock_major="60")
+    after = plan_with(spock_major="50")
+    reads = {"extversion FROM pg_extension": (True, ""),      # unreadable version
+             "SELECT 1 FROM pg_extension": (True, "1\n"),
+             "FROM spock.tables WHERE nspname": (True, "2\n")}
+
+    assert [i["name"] for i in pg_extensions.required_before_join(
+        loaded(**reads), before, before.node("n1"))] == ["lolor"]
+    assert pg_extensions.required_before_join(
+        loaded(**reads), after, after.node("n1")) == []
 
 
 def test_the_replicated_table_count_is_read_from_spock_not_guessed():

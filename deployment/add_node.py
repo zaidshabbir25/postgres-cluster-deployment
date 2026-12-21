@@ -724,7 +724,7 @@ def add(cluster_name, host_name=None, node_name=None, source_node=None,
         # Everything else is still created after the join, where the structure
         # sync has had its say.
         prejoin = pg_extensions.required_before_join(
-            source_executor, plan, source, selections=selections)
+            source_executor, plan, source, executor, node, selections=selections)
         if prejoin:
             names = ", ".join(item["name"] for item in prejoin)
             log.step_start("Create what the join requires",

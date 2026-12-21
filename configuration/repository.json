@@ -10,12 +10,15 @@
     "here. Use the SSH form git@github.com:pgEdge/<repo>.git when the host",
     "authenticates with a deploy key.",
     "",
-    "Defaults: spock/lolor/snowflake/ace -> https://github.com/pgEdge/<name>.git"
+    "Defaults: spock/lolor/snowflake/ace -> https://github.com/pgEdge/<name>.git,",
+    "postgis -> https://github.com/postgis/postgis.git (upstream; built from the",
+    "newest 3.6.x tag)."
   ],
   "repositories": {
-    "spock": "https://github.com/pgEdge/spock-priv.git",
+    "spock": "https://github.com/pgEdge/spock.git",
     "lolor": "https://github.com/pgEdge/lolor.git",
     "snowflake": "https://github.com/pgEdge/snowflake.git",
-    "ace": "https://github.com/pgEdge/ace.git"
+    "ace": "https://github.com/pgEdge/ace.git",
+    "postgis": "https://github.com/postgis/postgis.git"
   }
 }

@@ -33,6 +33,9 @@ DEFAULTS = {
     "lolor": "https://github.com/pgEdge/lolor.git",
     "snowflake": "https://github.com/pgEdge/snowflake.git",
     "ace": "https://github.com/pgEdge/ace.git",
+    # Upstream PostGIS, not a pgEdge repository. Overridable like the rest so a
+    # mirror or fork can stand in, but the default is the project's own remote.
+    "postgis": "https://github.com/postgis/postgis.git",
 }
 
 

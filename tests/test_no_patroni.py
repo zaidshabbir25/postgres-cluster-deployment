@@ -191,6 +191,37 @@ def test_start_and_stop_go_through_pg_ctl():
     assert any("pg_ctl -D" in c and "stop" in c for c in executor.commands)
 
 
+def test_start_creates_the_socket_directory_before_launching():
+    # A source build has no package to create /var/run/postgresql, and it is
+    # tmpfs a reboot clears; without this the postmaster FATALs on its socket
+    # lock file. The directory must be made, owned by the db user, before start.
+    plan = plan_without_patroni()
+    node = plan.node("n1")
+    executor = FakeExecutor({" status": (False, "no server running")})
+
+    pg_instance.start(executor, plan, node)
+
+    assert executor.ran("mkdir -p /var/run/postgresql")
+    assert executor.ran(f"chown {plan.db_user}:{plan.db_user} /var/run/postgresql")
+    mkdir_at = next(i for i, c in enumerate(executor.commands)
+                    if "mkdir -p /var/run/postgresql" in c)
+    start_at = next(i for i, c in enumerate(executor.commands)
+                    if "pg_ctl -D" in c and "-w start" in c)
+    assert mkdir_at < start_at, "socket dir must be created before pg_ctl start"
+    # /tmp always exists and is world-writable: the tool must not chown it.
+    assert not executor.ran("chown") or not any(
+        "chown" in c and c.rstrip().endswith("/tmp") for c in executor.commands)
+
+
+def test_the_socket_dirs_guc_and_the_created_dirs_cannot_drift():
+    # Both the GUC and the mkdir come from SOCKET_DIRS, so a change to one
+    # cannot silently diverge from the other.
+    plan = plan_without_patroni()
+    settings = pg_instance.parameters(plan, plan.node("n1"))
+    assert settings["unix_socket_directories"] == ",".join(pg_instance.SOCKET_DIRS)
+    assert "/var/run/postgresql" in pg_instance.SOCKET_DIRS
+
+
 def test_a_node_in_recovery_is_not_called_ready():
     plan = plan_without_patroni()
     executor = FakeExecutor({"pg_isready": (True, "accepting"),

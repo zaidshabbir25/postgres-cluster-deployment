@@ -94,6 +94,7 @@ def deployment_answers(hosts="1", method="1", nodes="2", pg_major="17",
                        lolor="n", lolor_mode=None, lolor_ref=None,
                        snowflake="n", snowflake_mode=None, snowflake_ref=None,
                        ace="n", ace_mode=None, ace_ref=None,
+                       postgis="n", postgis_mode=None,
                        cluster="", spock_major="", channel_or_branch="",
                        db_name="", db_user="", base_port="", base_restapi="",
                        clean="n", proceed="yes"):
@@ -124,13 +125,16 @@ def deployment_answers(hosts="1", method="1", nodes="2", pg_major="17",
         answers.append(base_restapi)            # no REST port without Patroni
     answers.append(clean)
     # Then each add-on: one yes/no, and saying yes opens one or two more.
-    for wanted, mode, ref in ((lolor, lolor_mode, lolor_ref),
-                              (snowflake, snowflake_mode, snowflake_ref),
-                              (ace, ace_mode, ace_ref)):
+    # postgis is pinned to the 3.6 series, so its source build asks no ref.
+    for name, wanted, mode, ref in (
+            ("lolor", lolor, lolor_mode, lolor_ref),
+            ("snowflake", snowflake, snowflake_mode, snowflake_ref),
+            ("ace", ace, ace_mode, ace_ref),
+            ("postgis", postgis, postgis_mode, None)):
         answers.append(wanted)
         if wanted == "y":
             answers.append(mode or "")
-            if mode == "source":
+            if mode == "source" and name != "postgis":
                 answers.append(ref or "")
     answers.append(proceed)
     return "\n".join(answers) + "\n"
@@ -856,6 +860,69 @@ def test_add_component_does_not_combine_with_the_other_modes(script, inventory):
 
     assert code != 0
     assert "works on its own" in output
+
+
+def test_add_component_on_a_source_cluster_asks_for_the_branch_to_build(
+        script, inventory):
+    # A manual-build cluster compiles the new component, so the ref the answer
+    # gives is folded into the component string handed to the CLI. (bash's
+    # read -p prompt only renders on a real terminal, so the test checks the
+    # behavioural outcome — the rewritten string — not the prompt text.)
+    code, output = run(script, inventory, "--add-component", "pgedge-lolor",
+                       answers="v1.2.3\n", facts=SOURCE_50)
+
+    assert code == 0
+    assert "pgedge-lolor:source@v1.2.3" in output
+
+
+def test_add_component_source_blank_answer_keeps_the_default(script, inventory):
+    # Pressing Enter leaves the component as written, so parse() resolves its
+    # own default rather than pinning an empty ref.
+    code, output = run(script, inventory, "--add-component", "pgedge-lolor",
+                       answers="\n", facts=SOURCE_50)
+
+    assert code == 0
+    assert "pgedge-lolor:source@" not in output
+    assert "--components pgedge-lolor " in output
+
+
+def test_add_component_source_asks_for_postgis_too(script, inventory):
+    # postgis is series-pinned, but the user still chooses the 3.6.x tag.
+    code, output = run(script, inventory, "--add-component", "postgis",
+                       answers="3.6.4\n", facts=SOURCE_50)
+
+    assert code == 0
+    assert "postgis:source@3.6.4" in output
+
+
+def test_add_component_source_leaves_an_explicit_ref_alone(script, inventory):
+    # A ref already pinned with @ref is not asked about again.
+    code, output = run(script, inventory, "--add-component",
+                       "pgedge-lolor:source@v9.9.9", facts=SOURCE_50)
+
+    assert code == 0
+    assert "pgedge-lolor:source@v9.9.9" in output
+
+
+def test_add_component_asks_each_component_on_a_source_cluster(script, inventory):
+    # Two buildable components, two questions, each ref folded in; order kept.
+    code, output = run(script, inventory, "--add-component",
+                       "pgedge-lolor,pgedge-snowflake",
+                       answers="v1.0.0\nv2.0.0\n", facts=SOURCE_50)
+
+    assert code == 0
+    assert "pgedge-lolor:source@v1.0.0,pgedge-snowflake:source@v2.0.0" in output
+
+
+def test_add_component_on_a_packaged_cluster_asks_nothing(script, inventory):
+    # Nothing is built, a ref does not apply, so the question is never asked
+    # and the component passes through untouched.
+    code, output = run(script, inventory, "--add-component", "pgedge-lolor",
+                       answers="v1.2.3\n", facts=PACKAGES_50)
+
+    assert code == 0
+    assert "Building:" not in output
+    assert "pgedge-lolor:source@" not in output
 
 
 # ---------------------------------------------------------------------------

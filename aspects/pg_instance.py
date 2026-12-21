@@ -23,6 +23,14 @@ from aspects import auth_setup, patroni_management, pg_server_management
 #: takes over; also what `logs` falls back to.
 STARTUP_LOG = "logfile"
 
+#: Directories the postmaster opens a Unix socket (and its lock file) in. A
+#: source build has no package to create /var/run/postgresql, and /var/run is
+#: tmpfs that a reboot clears, so the tool must create these itself. /tmp is a
+#: fallback, but PostgreSQL requires *every* listed directory to exist — it
+#: FATALs on the first missing one rather than skipping to the next — so a
+#: missing /var/run/postgresql stops the server even though /tmp is there.
+SOCKET_DIRS = ("/var/run/postgresql", "/tmp")
+
 
 def config_file(node):
     """postgresql.conf, which the server reads from its data directory."""
@@ -56,9 +64,7 @@ def parameters(plan, node):
     settings.update({
         "port": node.pg_port,
         "listen_addresses": "*",
-        # /tmp is included so a socket connection works even where the
-        # packaged socket directory does not exist.
-        "unix_socket_directories": "/var/run/postgresql,/tmp",
+        "unix_socket_directories": ",".join(SOCKET_DIRS),
     })
     return settings
 
@@ -119,6 +125,24 @@ def _pg_ctl(node):
     return f"{node.bin_dir}/pg_ctl -D {shlex.quote(node.data_dir)}"
 
 
+def ensure_socket_dirs(executor, plan, node):
+    """Create every unix_socket_directories entry, owned by the db user.
+
+    Runs before each start, not only at init: /var/run is tmpfs that a reboot
+    clears, and a source build has no package to recreate /var/run/postgresql,
+    so without this the postmaster FATALs on the socket lock file after any
+    reboot. Idempotent — mkdir -p and chown on a directory that already exists
+    are no-ops. /tmp is skipped (it always exists and is world-writable).
+    """
+    for directory in SOCKET_DIRS:
+        if directory == "/tmp":
+            continue
+        quoted = shlex.quote(directory)
+        executor.run(f"mkdir -p {quoted}", node=node.name)
+        executor.run(f"chown {plan.db_user}:{plan.db_user} {quoted}",
+                     node=node.name)
+
+
 def is_running(executor, plan, node):
     """Whether a postmaster is up on this data directory (pg_ctl status)."""
     ok, _ = executor.try_run(f"{_pg_ctl(node)} status", user=plan.db_user,
@@ -144,6 +168,7 @@ def start(executor, plan, node, run_logger=None):
     """Start the postmaster. Returns a message."""
     if is_running(executor, plan, node):
         return f"PostgreSQL already running on port {node.pg_port}"
+    ensure_socket_dirs(executor, plan, node)
     pg_server_management.start_server(
         executor, node.bin_dir, node.data_dir, node.pg_port, plan.db_user,
         node=node.name,
@@ -187,6 +212,7 @@ def restart(executor, plan, node):
     with the postmaster down we start it ourselves before giving up — a lost
     reply must not be reported as a failure that also took the node offline.
     """
+    ensure_socket_dirs(executor, plan, node)
     ok, output = executor.try_run(
         f"{_pg_ctl(node)} -o '-p {node.pg_port}' "
         f"-l {shlex.quote(node.data_dir)}/{STARTUP_LOG} -m fast -w restart",
