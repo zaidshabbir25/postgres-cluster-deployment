@@ -8,6 +8,8 @@ generate ids that embed a node number, nothing detects two nodes sharing one,
 and the collision only ever surfaces as duplicate keys long afterwards.
 """
 
+import re
+
 import pytest
 
 from aspects import pg_extensions
@@ -18,12 +20,48 @@ from tests.conftest import FakeExecutor, RecordingLogger
 PRELOADED = {"SHOW shared_preload_libraries": (True, "spock,lolor\n")}
 
 
+class PatroniExecutor(FakeExecutor):
+    """A node whose server reports a GUC once Patroni has applied it.
+
+    `lag` is how many times SHOW still gives the old answer after edit-config,
+    standing in for the wait until Patroni's next HA loop.
+    """
+
+    def __init__(self, replies=None, lag=0):
+        super().__init__(replies=replies)
+        self.dcs = {}
+        self.lag = lag
+
+    def _answer(self, command):
+        written = re.search(r"postgresql\.parameters\.([\w.]+)=(\S+)", command)
+        if written:
+            self.dcs[written.group(1)] = written.group(2)
+        shown = re.search(r"SHOW (\w+\.node)", command)
+        if shown and shown.group(1) in self.dcs:
+            self.commands.append(command)
+            if self.lag:
+                self.lag -= 1
+                return True, ""
+            return True, self.dcs[shown.group(1)] + "\n"
+        return super()._answer(command)
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    """A simulated clock: waiting for Patroni must not cost real seconds."""
+    now = [0.0]
+    monkeypatch.setattr(pg_extensions.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(pg_extensions.time, "sleep",
+                        lambda seconds: now.__setitem__(0, now[0] + seconds))
+    return now
+
+
 def loaded(**extra):
     """An executor on a node where the preloaded libraries are what a cluster
     deployed with --pg-extensions would have."""
     replies = dict(PRELOADED)
     replies.update(extra)
-    return FakeExecutor(replies=replies)
+    return PatroniExecutor(replies=replies)
 
 
 def node(name, role=ROLE_SPOCK, leader=None):
@@ -275,7 +313,8 @@ def test_the_guc_is_set_in_the_same_session_as_the_load_that_defines_it():
     _PG_init, and ALTER SYSTEM validates against the GUCs the current session
     knows. Setting it on its own fails with "unrecognized configuration
     parameter" — which is exactly what a real deployment hit."""
-    plan = plan_with(("n1", "n2"), pg_extensions=pg_extensions.parse("pgedge-snowflake"))
+    plan = plan_with(("n1", "n2"), ha="none",
+                     pg_extensions=pg_extensions.parse("pgedge-snowflake"))
     executor = FakeExecutor()
 
     created = pg_extensions.create_on_node(executor, plan, plan.node("n2"))
@@ -299,7 +338,7 @@ def test_the_extension_is_created_before_its_guc_is_set():
     extension = next(i for i, c in enumerate(executor.commands)
                      if "CREATE EXTENSION IF NOT EXISTS lolor" in c)
     guc = next(i for i, c in enumerate(executor.commands)
-               if "ALTER SYSTEM SET lolor.node" in c)
+               if "edit-config" in c and "lolor.node" in c)
     assert extension < guc
 
 
@@ -333,7 +372,7 @@ def test_snowflake_create_has_no_allow_other_sessions_prelude():
 def test_a_refused_load_falls_back_to_setting_the_guc_alone(logger):
     """A packaged build may name its library something else; the GUC can still
     be recognised if that library happens to be preloaded."""
-    plan = plan_with(pg_extensions=pg_extensions.parse("pgedge-lolor"))
+    plan = plan_with(ha="none", pg_extensions=pg_extensions.parse("pgedge-lolor"))
     executor = loaded(**{"LOAD": (False, "could not access file")})
 
     created = pg_extensions.create_on_node(executor, plan, plan.node("n1"),
@@ -353,12 +392,59 @@ def test_each_node_is_given_its_own_number():
         executor = loaded()
         pg_extensions.create_on_node(executor, plan, target)
         seen.append(next(c for c in executor.commands
-                         if "ALTER SYSTEM SET lolor.node" in c))
+                         if "edit-config" in c and "lolor.node" in c))
         assert "CREATE EXTENSION IF NOT EXISTS lolor" in " ".join(executor.commands)
 
-    assert "lolor.node = 1" in seen[0]
-    assert "lolor.node = 2" in seen[1]
-    assert "lolor.node = 3" in seen[2]
+    assert "lolor.node=1" in seen[0]
+    assert "lolor.node=2" in seen[1]
+    assert "lolor.node=3" in seen[2]
+
+
+def test_the_id_reaches_the_standbys_through_the_scope():
+    """ALTER SYSTEM writes postgresql.auto.conf, which is not replicated: a
+    standby promoted without the id fails every snowflake.nextval()."""
+    plan = plan_with(standbys=(("n1s1", "n1"),),
+                     pg_extensions=pg_extensions.parse("pgedge-snowflake"))
+    executor = loaded()
+
+    pg_extensions.create_on_node(executor, plan, plan.node("n1"))
+
+    edit = next(c for c in executor.commands if "edit-config" in c)
+    assert "pgedge-n1 " in edit
+    assert "postgresql.parameters.snowflake.node=1" in edit
+    assert not executor.ran("ALTER SYSTEM"), \
+        "postgresql.auto.conf would shadow the DCS value from then on"
+
+
+def test_the_id_is_waited_for_until_the_server_reports_it(clock):
+    """Patroni applies it on its next HA loop; an id still in flight would
+    pass the cluster-wide uniqueness check as an empty value."""
+    plan = plan_with(pg_extensions=pg_extensions.parse("pgedge-snowflake"))
+    executor = loaded()
+    executor.lag = 4
+
+    pg_extensions.create_on_node(executor, plan, plan.node("n1"))
+
+    assert sum("SHOW snowflake.node" in c for c in executor.commands) == 5
+    assert clock[0] == 4 * pg_extensions.IDENTITY_INTERVAL
+
+
+def test_an_id_the_server_never_reports_is_an_error():
+    """An older value in postgresql.auto.conf outranks the DCS."""
+    plan = plan_with(pg_extensions=pg_extensions.parse("pgedge-lolor"))
+    executor = FakeExecutor(replies={**PRELOADED,
+                                     "SHOW lolor.node": (True, "7\n")})
+
+    with pytest.raises(RuntimeError, match="still reports '7'.*auto.conf"):
+        pg_extensions.create_on_node(executor, plan, plan.node("n1"))
+
+
+def test_a_refused_dcs_write_is_an_error():
+    plan = plan_with(pg_extensions=pg_extensions.parse("pgedge-lolor"))
+    executor = loaded(**{"edit-config": (False, "no such scope")})
+
+    with pytest.raises(RuntimeError, match="lolor.node = 1.*no such scope"):
+        pg_extensions.create_on_node(executor, plan, plan.node("n1"))
 
 
 def test_a_cluster_with_no_extensions_creates_nothing():
@@ -661,7 +747,7 @@ def test_ace_is_never_created_in_a_database():
 
 def test_a_mixed_selection_creates_only_the_in_database_half():
     plan = plan_with(pg_extensions=pg_extensions.parse("pgedge-ace,pgedge-snowflake"))
-    executor = FakeExecutor()
+    executor = PatroniExecutor()
 
     assert pg_extensions.create_on_node(executor, plan, plan.node("n1")) == \
         ["snowflake"]
@@ -742,7 +828,7 @@ def test_an_extension_already_present_is_left_alone():
     assert not any("CREATE EXTENSION" in c for c in executor.commands)
     # The identity still gets set: that is the part nobody can reconstruct by
     # hand without knowing what every other node holds.
-    assert any("ALTER SYSTEM SET lolor.node" in c for c in executor.commands)
+    assert any("edit-config" in c and "lolor.node=" in c for c in executor.commands)
 
 
 def test_a_joining_node_still_gets_its_identity_when_creation_collides(logger):
@@ -757,7 +843,7 @@ def test_a_joining_node_still_gets_its_identity_when_creation_collides(logger):
 
     assert created == ["lolor"]
     assert logger.said("could not create lolor")
-    assert any("ALTER SYSTEM SET lolor.node" in c for c in executor.commands)
+    assert any("edit-config" in c and "lolor.node=" in c for c in executor.commands)
 
 
 def test_a_fresh_deployment_still_fails_loudly_on_a_bad_create():

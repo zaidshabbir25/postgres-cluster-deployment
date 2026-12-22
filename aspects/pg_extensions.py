@@ -32,7 +32,8 @@ differ:
 So the id is assigned per Spock node, and a standby deliberately inherits its
 leader's: a physical replica is a byte-for-byte copy, and when Patroni promotes
 it, it has to keep generating ids as the node it replaced rather than as a new
-one.
+one. Under Patroni that means the id lives in the scope's DCS configuration,
+which every member renders; ALTER SYSTEM would reach the leader alone.
 
 lolor must be in shared_preload_libraries — it refuses to be loaded on demand —
 so selecting it costs one restart of every server. snowflake does not.
@@ -40,6 +41,7 @@ so selecting it costs one restart of every server. snowflake does not.
 
 import re
 import shlex
+import time
 from dataclasses import dataclass
 
 from aspects import package_management, pg_server_management, platform_detect
@@ -1041,10 +1043,11 @@ def create_on_node(executor, plan, node, selections=None, run_logger=None,
     parameter", and creating the extension is not enough either, because
     CREATE EXTENSION does not load the library into the session.
 
-    So: create the extension, then LOAD the library and ALTER SYSTEM in one
-    session, where the second statement can see what the first defined. The
-    value lands in postgresql.auto.conf, which every later backend reads as a
-    custom placeholder whether or not the library is loaded.
+    So the extension is created first, and set_node_identity then stores the
+    value: in the scope's DCS configuration under Patroni, or with LOAD and
+    ALTER SYSTEM in one session without it. Either way it ends up in a
+    configuration file, which every later backend reads as a custom
+    placeholder whether or not the library is loaded.
 
     `strict` is False for a node joining an existing cluster. There, zodan's
     structure sync may already have copied the extension's own tables across
@@ -1126,7 +1129,69 @@ def create_on_node(executor, plan, node, selections=None, run_logger=None,
     return created
 
 
+# Patroni applies a DCS change on its next HA loop (loop_wait, 10s by default),
+# so allow a few of them before calling the change lost.
+IDENTITY_TIMEOUT = 45
+IDENTITY_INTERVAL = 2
+
+
 def set_node_identity(executor, plan, node, spec, identity, run_logger=None):
+    """Give this node its identity GUC, where it will survive a failover.
+
+    Under Patroni it is written to the scope's DCS configuration, so the
+    standbys carry it too. ALTER SYSTEM writes postgresql.auto.conf, which is
+    not replicated: a standby built before the extension was created would have
+    no id, and once promoted every snowflake.nextval() on it would fail.
+
+    Without Patroni there are no standbys and no DCS, so it is ALTER SYSTEM.
+    """
+    if plan.uses_patroni:
+        return _set_identity_through_patroni(executor, plan, node, spec,
+                                             identity, run_logger=run_logger)
+    return _set_identity_with_alter_system(executor, plan, node, spec,
+                                           identity, run_logger=run_logger)
+
+
+def _set_identity_through_patroni(executor, plan, node, spec, identity,
+                                  run_logger=None):
+    """Write the GUC to the DCS, then wait until the server reports it.
+
+    The wait matters: callers go on to compare identities across the cluster
+    or to join the node, and an id still in flight reads as no id at all.
+    """
+    # db_operations imports patroni_management, which imports this module.
+    from aspects import db_operations
+
+    ok, detail, _ = db_operations.guc_set(executor, plan, node, spec.guc,
+                                          identity)
+    if not ok:
+        raise RuntimeError(
+            f"{node.name}: could not set {spec.guc} = {identity}: {detail}")
+    if run_logger:
+        run_logger.node(node.name, detail)
+
+    deadline = time.monotonic() + IDENTITY_TIMEOUT
+    while True:
+        reported = (pg_server_management.scalar(
+            executor, node.bin_dir, node.pg_port, plan.db_user,
+            f"SHOW {spec.guc};", dbname=plan.db_name, node=node.name,
+            default="",
+        ) or "").strip()
+        if reported == str(identity):
+            return True
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"{node.name}: {spec.guc} = {identity} is in the DCS for "
+                f"{node.scope}, but the server still reports "
+                f"'{reported or 'nothing'}' after {IDENTITY_TIMEOUT}s. Check "
+                f"that Patroni is running, and that no older value in "
+                f"{node.data_dir}/postgresql.auto.conf overrides it."
+            )
+        time.sleep(IDENTITY_INTERVAL)
+
+
+def _set_identity_with_alter_system(executor, plan, node, spec, identity,
+                                    run_logger=None):
     """LOAD the library, then ALTER SYSTEM its node GUC, in one session.
 
     Falls back to ALTER SYSTEM alone when the LOAD is refused — a packaged

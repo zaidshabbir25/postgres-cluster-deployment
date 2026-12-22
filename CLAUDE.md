@@ -144,10 +144,14 @@ then GitHub, then the bundled copy in `configuration/spock/`.
 **Extension node identity.** `lolor.node` / `snowflake.node` must differ per
 node and nothing detects a clash until generated ids collide. The value comes
 from the number in the node's *name*, not its position — remove `n2` and `n3`
-would slide into a number another node already uses. And the GUC does not exist
-until the library is loaded, so it is set by `LOAD` + `ALTER SYSTEM` in one psql
-session (`pg_server_management.psql_session`); `CREATE EXTENSION` alone does not
-load it.
+would slide into a number another node already uses. Under Patroni the GUC is
+written to the scope's DCS configuration (`set_node_identity`), never with
+`ALTER SYSTEM`: `postgresql.auto.conf` is not replicated, so a standby built
+earlier would have no id once promoted. It then waits for the server to report
+the value, because Patroni applies it on its next HA loop. Without Patroni the
+GUC does not exist until the library is loaded, so it is set by `LOAD` +
+`ALTER SYSTEM` in one psql session (`pg_server_management.psql_session`);
+`CREATE EXTENSION` alone does not load it.
 
 **Patroni's live config.** `bootstrap.dcs` is read once, when a scope is
 created. Anything afterwards — permanent slots, synchronous settings — goes
