@@ -1353,7 +1353,10 @@ def _register_spock(subparsers, add_common):
     p.add_argument("sql_command", metavar="SQL")
 
     p = base("sequence-convert", "convert sequences to Snowflake sequences")
-    p.add_argument("--sequence", default="public.*")
+    p.add_argument("--sequence", default="public.*",
+                   help="one sequence, or schema.* for every sequence a "
+                        "column default uses, leaving identity columns out "
+                        "[public.*]")
 
 
 def _register_db(subparsers, add_common):

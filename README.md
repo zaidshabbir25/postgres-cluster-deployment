@@ -1747,7 +1747,10 @@ they do not.
 
 > **Sequences.** Plain PostgreSQL sequences hand out the same values on every
 > node, so a multi-master cluster generates colliding keys. `sequence-convert`
-> moves them to Snowflake sequences, which embed a node id.
+> moves them to Snowflake sequences, which embed a node id. Without
+> `--sequence` it converts every sequence in `public` that a column default
+> uses. Identity columns are named and left alone: converting one is rejected by
+> the other nodes and stops replication.
 
 ### db — databases, settings, read-only mode
 
