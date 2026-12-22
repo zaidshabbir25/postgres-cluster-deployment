@@ -84,6 +84,14 @@ ON CONFLICT (id) DO NOTHING;
 
 SAMPLE_TABLES = ("order_items", "orders", "customers")  # drop order
 
+# What each workload creates, in drop order: the only tables install may put in
+# a replication set and remove may drop.
+APP_TABLES = {
+    "pgbench": ("pgbench_history", "pgbench_accounts", "pgbench_tellers",
+                "pgbench_branches"),
+    "sample": SAMPLE_TABLES,
+}
+
 
 def node_offset(plan, node, span=1_000_000_000):
     """A disjoint primary-key range per node.
@@ -141,19 +149,32 @@ def install(executor_for, plan, app="pgbench", scale=1, rows=1000,
     if add_to_repset:
         if run_logger:
             run_logger.info("    adding tables to the default replication set")
-        ok, output, no_pk = spock_operations.repset_add_all_tables(
-            executor_for(first), plan, first, "default", ("public",),
-            sync_data=True,
-        )
-        results.append({"node": first.name, "step": "repset-add-all-tables",
-                        "ok": ok, "detail": output[:500]})
-        if not ok:
-            problems.append(f"{first.name}: repset-add-all-tables failed")
+        # By name, never the whole schema: the operator's own tables in public
+        # may be out of the set on purpose, and adding them here, on this node
+        # alone, would leave the nodes disagreeing about what replicates.
+        # Referenced tables first, the reverse of the drop order.
+        for table in reversed(APP_TABLES[app]):
+            ok, output = spock_operations.repset_add_table(
+                executor_for(first), plan, first, "default",
+                f"public.{table}", sync_data=True,
+            )
+            # Automatic DDL replication, or an earlier install, can have
+            # added it already.
+            ok = ok or "already" in output.lower()
+            results.append({"node": first.name, "table": table,
+                            "step": "repset-add-table", "ok": ok,
+                            "detail": output.strip()[:500]})
+            if not ok:
+                problems.append(f"{first.name}: adding {table} to the default "
+                                f"replication set failed — "
+                                f"{output.strip()[:200]}")
 
-        # Tables with no primary key are reported as warnings, not failures:
-        # repset_add_all_tables reports every such table in the schema, and a
-        # pre-existing unrelated one must not make installing a workload fail.
-        for entry in no_pk:
+        # A warning, not a failure: the workload is installed and usable.
+        ours = set(APP_TABLES[app])
+        for entry in spock_operations.tables_without_primary_key(
+                executor_for(first), plan, first):
+            if entry["table"] not in ours:
+                continue
             warnings.append(
                 f"{entry['schema']}.{entry['table']} has no primary key — "
                 f"Spock will replicate INSERTs into it but silently drop "
@@ -223,10 +244,7 @@ def remove(executor_for, plan, app="pgbench", run_logger=None):
     if app not in APPS:
         return False, {"problems": [f"unknown app {app!r}"]}
 
-    tables = (
-        ("pgbench_history", "pgbench_accounts", "pgbench_tellers", "pgbench_branches")
-        if app == "pgbench" else SAMPLE_TABLES
-    )
+    tables = APP_TABLES[app]
     results, problems = [], []
 
     for node in plan.spock_nodes:

@@ -1850,7 +1850,8 @@ Only the first node is seeded; the others receive the data through replication,
 which is a genuine end-to-end test that replication works. `pgbench_history` has
 no primary key of its own, so a primary key is added after initialisation —
 without it a pgbench run against a multi-master cluster diverges and the cause
-is very hard to see.
+is very hard to see. Only the workload's own tables are added to the `default`
+replication set; other tables in `public` are left as they are.
 
 `CREATE INDEX CONCURRENTLY` cannot run in a transaction, so Spock cannot
 replicate it; `concurrent-index` issues it on every node directly.
