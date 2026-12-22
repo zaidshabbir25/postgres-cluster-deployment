@@ -3,7 +3,7 @@
 
 Seven findings, each pinned here: a column named `t` made the row hash
 hash that column alone; `--no-truncate` promised a merge that Spock's resync
-cannot do; the drill-down silently stopped at 5000 rows; a last row ending
+cannot do; the drill-down silently stopped short; a last row ending
 in NULL lost a field to strip(); the ace health check failed on a schema with
 no tables; its workspace was root's; and a node that could not be read was
 reported as a node with every object missing.
@@ -33,6 +33,8 @@ def two_nodes():
 
 
 SEP = "\x1f"
+# In the query that reads rows, and in no checksum query.
+READ_ROWS = "::text) FROM"
 
 
 def per_node(replies_by_port):
@@ -77,23 +79,61 @@ def test_the_row_is_hashed_under_an_alias_no_column_can_shadow():
 # ---------------------------------------------------------------------------
 
 
-def test_a_capped_bucket_is_reported_not_passed_off_as_complete(monkeypatch):
-    monkeypatch.setattr(consistency, "MAX_ROWS_PER_BUCKET", 2)
+def test_rows_past_the_limit_are_reported_not_passed_off_as_complete(monkeypatch):
+    monkeypatch.setattr(consistency, "MAX_DRILL_ROWS", 4)
     plan = two_nodes()
     executor_for, executor = per_node({
-        5432: {"string_agg": (True, f"0{SEP}3{SEP}aaa\n"),
-               "LIMIT": (True, f"1{SEP}x\n2{SEP}y\n3{SEP}z\n")},
-        5433: {"string_agg": (True, f"0{SEP}3{SEP}bbb\n"),
-               "LIMIT": (True, f"1{SEP}x\n2{SEP}Y\n3{SEP}z\n")},
+        5432: {"string_agg": (True, f"0{SEP}3{SEP}aaa\n1{SEP}3{SEP}ccc\n"),
+               READ_ROWS: (True, f"1{SEP}x\n2{SEP}y\n3{SEP}z\n")},
+        5433: {"string_agg": (True, f"0{SEP}3{SEP}bbb\n1{SEP}3{SEP}ddd\n"),
+               READ_ROWS: (True, f"1{SEP}x\n2{SEP}Y\n3{SEP}z\n")},
     })
     executor.replies = {"pg_index": (True, "id\n")}
 
-    ok, report = consistency.table_diff(executor_for, plan, "public.rows", buckets=1)
+    ok, report = consistency.table_diff(executor_for, plan, "public.rows", buckets=2)
 
     assert ok is False
-    assert report["mismatches"]["n2"]["capped_buckets"] == ["0"]
-    assert any("incomplete" in p and "--buckets 16" in p for p in report["problems"])
-    assert any("LIMIT 3" in c for c in executor.commands), "asks for one past the cap"
+    assert report["mismatches"]["n2"]["incomplete"] is True
+    assert report["mismatches"]["n2"]["keys"]["different_values"] == ["2"]
+    assert any("incomplete" in p and "about 3 more" in p
+               for p in report["problems"])
+    reads = [c for c in executor.commands if READ_ROWS in c]
+    assert all("IN (0)" in c for c in reads), "whole groups or none"
+
+
+def test_the_number_of_scans_does_not_grow_with_the_buckets_that_differ():
+    """One scan per bucket and node took 98 seconds on a million rows."""
+    plan = two_nodes()
+    big = {n: "".join(f"{b}{SEP}15000{SEP}{n}{b}\n" for b in range(64))
+           for n in ("a", "b")}
+    executor_for, executor = per_node({
+        5432: {"string_agg": (True, big["a"]), READ_ROWS: (True, f"1{SEP}x\n")},
+        5433: {"string_agg": (True, big["b"]), READ_ROWS: (True, f"1{SEP}y\n")},
+    })
+    executor.replies = {"pg_index": (True, "id\n")}
+
+    consistency.table_diff(executor_for, plan, "public.rows")
+
+    scans = [c for c in executor.commands if "FROM public.rows" in c]
+    assert len(scans) == 6, "buckets, groups, rows — on two nodes"
+    assert any("* 150" in c for c in scans), "15000 rows in groups of 100"
+
+
+def test_rows_that_cannot_be_read_are_not_reported_as_missing():
+    plan = two_nodes()
+    executor_for, executor = per_node({
+        5432: {"string_agg": (True, f"0{SEP}2{SEP}aaa\n"),
+               READ_ROWS: (True, f"1{SEP}x\n2{SEP}y\n")},
+        5433: {"string_agg": (True, f"0{SEP}2{SEP}bbb\n"),
+               READ_ROWS: (False, "connection refused")},
+    })
+    executor.replies = {"pg_index": (True, "id\n")}
+
+    ok, report = consistency.table_diff(executor_for, plan, "public.rows")
+
+    assert ok is False
+    assert "keys" not in report["mismatches"]["n2"]
+    assert any("could not be read" in p for p in report["problems"])
 
 
 # ---------------------------------------------------------------------------
@@ -109,9 +149,9 @@ def merge_cluster(diff_keys_only_on_source=("7",), different=("9",), extra=("42"
                           for k in sorted(set(different) | set(extra) | {"1"}))
     executor_for, executor = per_node({
         5432: {"string_agg": (True, f"0{SEP}3{SEP}aaa\n"),
-               "LIMIT": (True, source_rows)},
+               READ_ROWS: (True, source_rows)},
         5433: {"string_agg": (True, f"0{SEP}3{SEP}bbb\n"),
-               "LIMIT": (True, target_rows),
+               READ_ROWS: (True, target_rows),
                "format_type": (True, f"id{SEP}bigint{SEP}{SEP}\nv{SEP}text{SEP}{SEP}\n")},
     })
     executor.replies = {"pg_index": (True, "id\n")}
@@ -154,7 +194,7 @@ def test_a_target_that_already_agrees_is_left_alone():
 
 
 def test_a_merge_the_diff_could_not_list_fully_is_refused(monkeypatch):
-    monkeypatch.setattr(consistency, "MAX_ROWS_PER_BUCKET", 1)
+    monkeypatch.setattr(consistency, "MAX_DRILL_ROWS", 1)
     plan, executor_for, executor = merge_cluster()
 
     ok, report = consistency.table_repair(executor_for, plan, "public.rows", "n1",
@@ -319,9 +359,9 @@ def test_a_where_with_an_or_does_not_escape_the_bucket():
     consistency.table_diff(executor_for, plan, "public.rows",
                            where="id = 5 OR id = 7")
 
-    drills = [c for c in executor.commands if "LIMIT" in c]
+    drills = [c for c in executor.commands if READ_ROWS in c]
     assert drills
-    assert all("AND (id = 5 OR id = 7) " in c for c in drills)
+    assert all("AND (id = 5 OR id = 7)" in c for c in drills)
 
 
 # ---------------------------------------------------------------------------

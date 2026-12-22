@@ -1890,16 +1890,15 @@ Row counts:
 
 A full-table hash would be simpler but can only answer "same or not" — it cannot
 tell you which rows, which is the answer you actually need. The drill-down
-lists at most 5000 rows per differing bucket; a bucket past that is reported
-as capped, with the `--buckets` value to rerun with, rather than passed off
-as the whole list.
+takes two more scans per node however many buckets differ: one splits them into
+groups of about a hundred rows, the next reads the groups that disagree. It
+stops at 100,000 rows read per node and says so when it does, rather than
+passing the list off as complete.
 
 Table names are taken as the catalog has them: `public.Orders` is the table
-`"Orders"`.
-
-`diff schema` compares columns (with their full type, default and nullability),
-indexes, constraints and functions, leaving out functions that belong to an
-extension.
+`"Orders"`. `diff schema` compares columns (with their full type, default and
+nullability), indexes, constraints and functions, leaving out functions that
+belong to an extension.
 
 `diff repair` resyncs a table through Spock's own `sub_resync_table`, so the copy
 goes over the existing subscription rather than a side channel. It **overwrites**
