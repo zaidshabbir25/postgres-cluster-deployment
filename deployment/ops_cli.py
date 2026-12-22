@@ -1030,9 +1030,10 @@ def cmd_diff(args):
                 counts = payload.get("object_counts", {})
                 if counts:
                     print("Object counts per node:")
-                    rows = [{"node": n, **c} for n, c in counts.items()]
+                    rows = [{"node": n, **{k: str(v) for k, v in c.items()}}
+                            for n, c in counts.items()]
                     print(_table(rows, ["node", "columns", "indexes",
-                                        "constraints"]))
+                                        "constraints", "functions"]))
                     print()
             return _report(ok, payload, args.json, f"Schema {args.schema!r}")
 

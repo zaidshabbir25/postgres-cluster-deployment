@@ -199,10 +199,10 @@ def test_blank_lines_are_still_skipped():
 def test_an_unreadable_node_is_reported_as_unreadable_not_as_missing_everything():
     plan = two_nodes()
     executor_for, executor = per_node({
-        5432: {"information_schema.columns": (True, f"rows.id{SEP}bigint:-:64:NO:-\n"),
+        5432: {"FROM pg_attribute": (True, f"rows.id{SEP}bigint not null\n"),
                "pg_indexes": (True, f"rows_pkey{SEP}CREATE UNIQUE INDEX ...\n"),
                "pg_constraint": (True, f"rows_pkey{SEP}PRIMARY KEY (id)\n")},
-        5433: {"information_schema.columns": (False, "connection refused"),
+        5433: {"FROM pg_attribute": (False, "connection refused"),
                "pg_indexes": (False, "connection refused"),
                "pg_constraint": (False, "connection refused")},
     })
@@ -356,3 +356,40 @@ def test_repair_with_truncate_still_names_the_subscription(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "OK n2 via sub_n1_n2" in out
     assert "public.rows resynced from n1" in out
+
+
+# ---------------------------------------------------------------------------
+# schema differences that used to read as OK
+# ---------------------------------------------------------------------------
+
+
+def schemas(first, second):
+    executor_for, executor = per_node({5432: first, 5433: second})
+    return consistency.schema_diff(executor_for, two_nodes()) + (executor,)
+
+
+def test_a_type_is_compared_in_full():
+    """information_schema gives numeric(12,2) and numeric(12,4) one
+    description, and text[] and int[] another."""
+    ok, report, executor = schemas(
+        {"FROM pg_attribute": (True, f"t.n{SEP}numeric(12,2)\nt.a{SEP}text[]\n")},
+        {"FROM pg_attribute": (True, f"t.n{SEP}numeric(12,4)\nt.a{SEP}integer[]\n")})
+
+    assert ok is False
+    assert any("t.n differs" in p and "numeric(12,4)" in p
+               for p in report["problems"])
+    assert any("t.a differs" in p for p in report["problems"])
+    assert executor.ran("format_type(a.atttypid, a.atttypmod)")
+
+
+def test_functions_are_compared_without_the_extensions_own():
+    ok, report, executor = schemas(
+        {"FROM pg_proc": (True, f"f(integer){SEP}aaa\ng(){SEP}x\n")},
+        {"FROM pg_proc": (True, f"f(integer){SEP}bbb\n")})
+
+    assert ok is False
+    assert report["problems"] == [
+        "n2: function g() is missing (present on n1)",
+        "n2: function f(integer) differs from n1"]
+    assert any("FROM pg_proc" in c and "pg_depend" in c
+               for c in executor.commands)

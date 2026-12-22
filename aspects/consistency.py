@@ -30,7 +30,7 @@ DEFAULT_BUCKETS = 64
 
 # Chopping the trailing 's' gives "indexe", so name the singulars explicitly.
 SINGULAR = {"columns": "column", "indexes": "index",
-            "constraints": "constraint"}
+            "constraints": "constraint", "functions": "function"}
 # Cap the rows pulled back when drilling into a mismatching bucket, so a table
 # that has diverged wholesale reports a bounded sample rather than hanging.
 # A bucket that hits the cap is reported as such: a silent sample once hid
@@ -200,16 +200,26 @@ def repset_diff(executor_for, plan, repset="default", schema="public"):
 
 def _schema_fingerprint(executor, plan, node, schema):
     """One row per object, hashed — a comparable digest of a node's schema."""
+    # format_type, not information_schema: that one leaves out the scale of a
+    # numeric and calls every array "ARRAY", so numeric(12,2) against
+    # numeric(12,4) and text[] against int[] were reported as OK.
     columns = pg.dict_rows(
         executor, node.bin_dir, node.pg_port, plan.db_user,
-        f"SELECT c.table_name || '.' || c.column_name, "
-        f"  c.data_type || ':' || coalesce(c.character_maximum_length::text, '-') "
-        f"    || ':' || coalesce(c.numeric_precision::text, '-') "
-        f"    || ':' || c.is_nullable "
-        f"    || ':' || coalesce(c.column_default, '-') "
-        f"FROM information_schema.columns c "
-        f"WHERE c.table_schema = {_lit(schema)} "
-        f"ORDER BY 1;",
+        f"SELECT c.relname || '.' || a.attname, "
+        f"  format_type(a.atttypid, a.atttypmod) "
+        f"    || CASE WHEN a.attnotnull THEN ' not null' ELSE '' END "
+        f"    || CASE WHEN a.attidentity <> '' "
+        f"       THEN ' identity ' || a.attidentity::text ELSE '' END "
+        f"    || CASE WHEN a.attgenerated <> '' "
+        f"       THEN ' generated ' || a.attgenerated::text ELSE '' END "
+        f"    || coalesce(' default ' || translate("
+        f"       pg_get_expr(d.adbin, d.adrelid), chr(10) || chr(13), '  '), '') "
+        f"FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
+        f"LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid "
+        f"  AND d.adnum = a.attnum "
+        f"WHERE c.relnamespace = {_lit(schema)}::regnamespace "
+        f"AND c.relkind IN ('r', 'p', 'v', 'm', 'f') "
+        f"AND a.attnum > 0 AND NOT a.attisdropped ORDER BY 1;",
         ["object", "definition"], dbname=plan.db_name, node=node.name,
     )
     indexes = pg.dict_rows(
@@ -224,7 +234,24 @@ def _schema_fingerprint(executor, plan, node, schema):
         f"WHERE connamespace = {_lit(schema)}::regnamespace ORDER BY 1;",
         ["object", "definition"], dbname=plan.db_name, node=node.name,
     )
-    if columns is None or indexes is None or constraints is None:
+    # Hashed, because a body runs over many lines. Functions that belong to an
+    # extension are left to the extension's version. An aggregate has no
+    # definition to ask for, so its result type stands in.
+    functions = pg.dict_rows(
+        executor, node.bin_dir, node.pg_port, plan.db_user,
+        f"SELECT p.proname || '(' || pg_get_function_identity_arguments(p.oid) "
+        f"    || ')', "
+        f"  CASE WHEN p.prokind = 'a' THEN 'aggregate ' "
+        f"    || format_type(p.prorettype, NULL) "
+        f"  ELSE md5(pg_get_functiondef(p.oid)) END "
+        f"FROM pg_proc p WHERE p.pronamespace = {_lit(schema)}::regnamespace "
+        f"AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.objid = p.oid "
+        f"  AND e.classid = 'pg_proc'::regclass AND e.deptype = 'e') "
+        f"ORDER BY 1;",
+        ["object", "definition"], dbname=plan.db_name, node=node.name,
+    )
+    if columns is None or indexes is None or constraints is None \
+            or functions is None:
         # A node that cannot be asked is not a node with an empty schema:
         # reporting every object as "missing on n2" sent an operator looking
         # for DDL drift during an outage.
@@ -233,11 +260,12 @@ def _schema_fingerprint(executor, plan, node, schema):
         "columns": {r["object"]: r["definition"] for r in columns},
         "indexes": {r["object"]: r["definition"] for r in indexes},
         "constraints": {r["object"]: r["definition"] for r in constraints},
+        "functions": {r["object"]: r["definition"] for r in functions},
     }
 
 
 def schema_diff(executor_for, plan, schema="public"):
-    """Compare column, index and constraint definitions across nodes.
+    """Compare column, index, constraint and function definitions.
 
     Compared against the first Spock node as the reference, because in a
     multi-master cluster there is no authoritative copy — the report says
@@ -269,7 +297,7 @@ def schema_diff(executor_for, plan, schema="public"):
         if name == reference_name:
             continue
         node_diff = {}
-        for category in ("columns", "indexes", "constraints"):
+        for category in SINGULAR:
             ref, other = reference[category], fingerprint[category]
             missing = sorted(set(ref) - set(other))
             extra = sorted(set(other) - set(ref))
@@ -288,10 +316,10 @@ def schema_diff(executor_for, plan, schema="public"):
                     problems.append(f"{name}: {noun} {key} is present but "
                                     f"absent on {reference_name}")
                 for key in changed:
-                    problems.append(
-                        f"{name}: {noun} {key} differs from "
-                        f"{reference_name} ({ref[key]!r} vs {other[key]!r})"
-                    )
+                    detail = ("" if category == "functions" else
+                              f" ({ref[key]!r} vs {other[key]!r})")
+                    problems.append(f"{name}: {noun} {key} differs from "
+                                    f"{reference_name}{detail}")
         if node_diff:
             differences[name] = node_diff
 
@@ -299,7 +327,7 @@ def schema_diff(executor_for, plan, schema="public"):
         "schema": schema,
         "reference": reference_name,
         "object_counts": {
-            n: {c: len(f[c]) for c in ("columns", "indexes", "constraints")}
+            n: {c: len(f[c]) for c in SINGULAR}
             for n, f in fingerprints.items()
         },
         "differences": differences,

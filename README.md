@@ -1894,6 +1894,10 @@ lists at most 5000 rows per differing bucket; a bucket past that is reported
 as capped, with the `--buckets` value to rerun with, rather than passed off
 as the whole list.
 
+`diff schema` compares columns (with their full type, default and nullability),
+indexes, constraints and functions, leaving out functions that belong to an
+extension.
+
 `diff repair` resyncs a table through Spock's own `sub_resync_table`, so the copy
 goes over the existing subscription rather than a side channel. It **overwrites**
 the target nodes' copy, and asks for confirmation before doing so. In a
