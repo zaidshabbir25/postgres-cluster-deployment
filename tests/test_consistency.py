@@ -243,6 +243,57 @@ def test_a_real_mismatch_still_fails():
     assert result.status == regression.FAILED
 
 
+def ace_verdict(**replies):
+    plan = plan_with()
+    executor = ready(**{"command -v ace": (True, ""), **replies})
+    return regression.suite_for("ace").run(executor, plan, plan.node("n1"),
+                                           "installed")
+
+
+def test_spock_metadata_drift_fails_although_ace_exits_zero():
+    """ACE's own output on a cluster with a table in the default set on one
+    node only. The check read it as ok."""
+    result = ace_verdict(**{"spock-diff": (True, (
+        "===== Spock Diff =====\n\nComparing n1 vs n2:\n"
+        "✘ Differences found:\n"
+        "    Table placement in replication sets differs:\n"
+        "      - Table 'public.t':\n"))})
+
+    assert result.status == regression.FAILED
+    assert result.tests == {"total": 3, "passed": 2, "failed": 1}
+    assert "spock-diff" in result.output and "Differences found" in result.output
+
+
+def test_no_differences_found_is_a_pass():
+    result = ace_verdict(**{"spock-diff": (True, (
+        "Comparing n1 vs n2:\n✔ No differences found.\n"
+        "  Replication rules are the same for n1 and n2\n"))})
+
+    assert result.status == regression.PASSED, result.output
+
+
+def test_a_matching_table_passes_although_ace_logs_the_word_mismatches():
+    """ACE prints this line for every table it compares. Reading it as a
+    difference failed the check on every cluster that had a table."""
+    clean = ("INFO Initial hash calculations complete. Proceeding with "
+             "comparisons for mismatches...\nINFO ✔ TABLES MATCH\n"
+             "INFO   1 table(s) are identical:\n")
+    result = ace_verdict(**{"schema-diff": (True, clean),
+                            "repset-diff": (True, clean)})
+
+    assert result.status == regression.PASSED, result.output
+
+
+def test_a_table_in_the_set_on_some_nodes_only_fails_with_equal_rows():
+    result = ace_verdict(**{"repset-diff": (True, (
+        "INFO TABLES MATCH\nINFO   3 table(s) are identical:\n"
+        "WARN   1 table(s) not present on all nodes:\n"
+        "WARN     - public.t found on [n2] but missing from [n1]\n"))})
+
+    assert result.status == regression.FAILED
+    assert "1 table(s) not present on all nodes" in result.output
+
+
 def test_the_workspace_belongs_to_the_database_user_who_runs_ace():
     plan = plan_with()
     executor = ready(**{"command -v ace": (True, "")})
