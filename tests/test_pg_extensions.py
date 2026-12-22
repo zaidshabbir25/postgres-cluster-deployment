@@ -478,7 +478,8 @@ def test_lolors_tables_are_added_to_a_replication_set():
     added, problems = pg_extensions.replicate_tables(executor, plan,
                                                      plan.node("n1"))
 
-    assert added == ["lolor.pg_largeobject", "lolor.pg_largeobject_metadata"]
+    assert added == ["lolor.pg_largeobject", "lolor.pg_largeobject_metadata",
+                     "lolor.pg_largeobject_description"]
     assert problems == []
 
 
@@ -491,7 +492,21 @@ def test_a_table_already_in_the_set_is_not_a_problem():
     added, problems = pg_extensions.replicate_tables(executor, plan,
                                                      plan.node("n1"))
 
-    assert len(added) == 2 and problems == []
+    assert len(added) == 3 and problems == []
+
+
+def test_a_table_an_older_lolor_does_not_have_is_skipped():
+    """pg_largeobject_description arrived in lolor 2.0.0."""
+    plan = plan_with(pg_extensions=pg_extensions.parse("pgedge-lolor"))
+    executor = FakeExecutor(replies={"to_regclass": (True, "f\n")})
+
+    added, problems = pg_extensions.replicate_tables(executor, plan,
+                                                     plan.node("n1"))
+
+    assert added == ["lolor.pg_largeobject", "lolor.pg_largeobject_metadata"]
+    assert problems == []
+    assert not any("repset_add_table" in c and "description" in c
+                   for c in executor.commands)
 
 
 def test_snowflake_has_no_tables_of_its_own_to_replicate():

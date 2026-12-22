@@ -1228,11 +1228,20 @@ def _set_identity_with_alter_system(executor, plan, node, spec, identity,
 
 
 # Tables lolor creates and Spock must carry, or large objects replicate
-# nowhere — which is the entire reason lolor exists. Both READMEs say to add
+# nowhere — which is the entire reason lolor exists. The third holds the
+# comments of objects migrated from native storage: without it an unlink
+# leaves the comment behind on the peers. Both READMEs say to add
 # them to a replication set by hand; the deployment does it once, after
 # cross-wiring, because a repset only exists from then on.
 REPLICATED_TABLES = {
-    "lolor": ("lolor.pg_largeobject", "lolor.pg_largeobject_metadata"),
+    "lolor": ("lolor.pg_largeobject", "lolor.pg_largeobject_metadata",
+              "lolor.pg_largeobject_description"),
+}
+
+# Tables an older release of the extension does not have. Their absence is
+# not a problem to report.
+ABSENT_IN_OLDER_RELEASES = {
+    "lolor.pg_largeobject_description",     # new in lolor 2.0.0
 }
 
 
@@ -1250,6 +1259,14 @@ def replicate_tables(executor, plan, node, selections=None, repset="default",
     added, problems = [], []
     for item in selections:
         for table in REPLICATED_TABLES.get(item["name"], ()):
+            if table in ABSENT_IN_OLDER_RELEASES:
+                exists = pg_server_management.scalar(
+                    executor, node.bin_dir, node.pg_port, plan.db_user,
+                    f"SELECT to_regclass('{table}') IS NOT NULL;",
+                    dbname=plan.db_name, node=node.name, default="",
+                )
+                if exists == "f":
+                    continue
             ok, output = spock_operations.repset_add_table(
                 executor, plan, node, repset, table, sync_data=False
             )

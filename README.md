@@ -930,8 +930,9 @@ server and the deployment fails if two of them match. A standby deliberately
 inherits its leader's number: it is a byte-for-byte copy, and a promotion must
 not change the number the ids issued before it were generated under.
 
-For lolor, `lolor.pg_largeobject` and `lolor.pg_largeobject_metadata` are added
-to the default replication set once the extension exists. Without that step
+For lolor, `lolor.pg_largeobject`, `lolor.pg_largeobject_metadata` and, from
+lolor 2.0.0, `lolor.pg_largeobject_description` are added to the default
+replication set once the extension exists. Without that step
 lolor is installed and inert — large objects land in its schema and replicate
 nowhere, which is the one thing it exists to fix.
 
