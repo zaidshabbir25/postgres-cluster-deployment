@@ -23,6 +23,8 @@ A full-table hash would also work and be simpler, but it can only ever answer
 "the same or not" — it cannot say which rows, which is the answer you need.
 """
 
+import re
+
 from aspects import pg_server_management as pg
 from aspects import spock_operations
 
@@ -51,12 +53,35 @@ def _lit(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
+_TABLE = re.compile(r'''^(?:("(?:[^"]|"")+"|[^."]+)\.)?("(?:[^"]|"")+"|.+)$''')
+
+
 def _split_table(table):
-    """Split 'schema.table' into its parts, defaulting the schema to public."""
-    if "." in table:
-        schema, _, name = table.partition(".")
-        return schema, name
-    return "public", table
+    """Split 'schema.table' into its parts, defaulting the schema to public.
+
+    The name is taken as written, as the catalog has it: public.Orders is the
+    table "Orders". Quoting it, public."Orders", means the same.
+    """
+    match = _TABLE.match(table)
+    if not match:
+        return "public", table
+
+    def bare(part):
+        if part.startswith('"') and part.endswith('"') and len(part) > 2:
+            return part[1:-1].replace('""', '"')
+        return part
+    return bare(match.group(1) or "public"), bare(match.group(2))
+
+
+def _ident(name):
+    """An identifier for SQL, quoted only where PostgreSQL would fold it."""
+    if re.fullmatch(r"[a-z_][a-z0-9_]*", name):
+        return name
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _qualified(table):
+    return ".".join(_ident(part) for part in _split_table(table))
 
 
 # A portable 32-bit bucket from any text: take the first 8 hex digits of the
@@ -341,11 +366,12 @@ def schema_diff(executor_for, plan, schema="public"):
 
 
 def primary_key_columns(executor, plan, node, table):
-    """Ordered primary key columns for a table, or [] when it has none."""
+    """Ordered primary key columns, quoted for SQL where they need it, or []
+    when the table has none."""
     schema, name = _split_table(table)
     result = pg.rows(
         executor, node.bin_dir, node.pg_port, plan.db_user,
-        f"SELECT a.attname FROM pg_index i "
+        f"SELECT quote_ident(a.attname) FROM pg_index i "
         f"JOIN pg_class c ON c.oid = i.indrelid "
         f"JOIN pg_namespace n ON n.oid = c.relnamespace "
         f"JOIN unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true "
@@ -379,7 +405,7 @@ def _bucket_checksums(executor, plan, node, table, pk_columns, buckets,
         executor, node.bin_dir, node.pg_port, plan.db_user,
         f"SELECT {bucket} AS bucket, count(*)::text, "
         f"  md5(string_agg(md5({ROW}::text), '' ORDER BY {order})) "
-        f"FROM {table} {ROW} {filter_clause}"
+        f"FROM {_qualified(table)} {ROW} {filter_clause}"
         f"GROUP BY 1 ORDER BY 1;",
         ["bucket", "rows", "digest"],
         dbname=plan.db_name, node=node.name,
@@ -401,7 +427,8 @@ def _bucket_rows(executor, plan, node, table, pk_columns, buckets, bucket,
 
     result = pg.dict_rows(
         executor, node.bin_dir, node.pg_port, plan.db_user,
-        f"SELECT {_pk_render(pk_columns)}, md5({ROW}::text) FROM {table} {ROW} "
+        f"SELECT {_pk_render(pk_columns)}, md5({ROW}::text) "
+        f"FROM {_qualified(table)} {ROW} "
         f"WHERE {bucket_expr} = {bucket} {filter_clause}"
         f"ORDER BY {order} LIMIT {MAX_ROWS_PER_BUCKET + 1};",
         ["pk", "digest"], dbname=plan.db_name, node=node.name,
@@ -428,6 +455,15 @@ def table_diff(executor_for, plan, table, buckets=DEFAULT_BUCKETS, where=None,
     reference = plan.node(reference) if reference else nodes[0]
     pk_columns = primary_key_columns(executor_for(reference), plan, reference, table)
     if not pk_columns:
+        exists = pg.scalar(
+            executor_for(reference), reference.bin_dir, reference.pg_port,
+            plan.db_user,
+            f"SELECT to_regclass({_lit(_qualified(table))}) IS NOT NULL;",
+            dbname=plan.db_name, node=reference.name, default="",
+        )
+        if exists == "f":
+            return False, {"table": table, "problems": [
+                f"{table} does not exist on {reference.name}"]}
         return False, {
             "table": table,
             "problems": [
@@ -546,7 +582,7 @@ def _table_columns(executor, plan, node, table):
     schema, name = _split_table(table)
     return pg.rows(
         executor, node.bin_dir, node.pg_port, plan.db_user,
-        f"SELECT a.attname, format_type(a.atttypid, a.atttypmod), "
+        f"SELECT quote_ident(a.attname), format_type(a.atttypid, a.atttypmod), "
         f"  a.attidentity, a.attgenerated "
         f"FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
         f"JOIN pg_namespace n ON n.oid = c.relnamespace "
@@ -585,11 +621,11 @@ def _merge_rows(executor, plan, source, target, table, pk_columns, keys,
     merged = 0
     for start in range(0, len(keys), MERGE_CHUNK):
         chunk = keys[start:start + MERGE_CHUNK]
-        remote = (f"SELECT {names} FROM {table} {ROW} "
+        remote = (f"SELECT {names} FROM {_qualified(table)} {ROW} "
                   f"WHERE ({_pk_render(pk_columns)}) IN "
                   f"({', '.join(_lit(k) for k in chunk)})")
         sql = (f"SELECT spock.repair_mode(true); "
-               f"INSERT INTO {table} ({names}) {overriding}"
+               f"INSERT INTO {_qualified(table)} ({names}) {overriding}"
                f"SELECT {names} FROM dblink({_lit(dsn)}, {_lit(remote)}) "
                f"AS {ROW}({definition}) {conflict};")
         code, output = pg.psql(
@@ -659,7 +695,8 @@ def table_repair(executor_for, plan, table, source_node_name, target_node_names=
                 f"via {subscription}"
             )
         ok, output = spock_operations.sub_resync_table(
-            executor, plan, target, subscription, table, truncate=True
+            executor, plan, target, subscription, _qualified(table),
+            truncate=True
         )
         results.append({"node": target.name, "subscription": subscription,
                         "ok": ok, "output": output[:1000]})
@@ -668,7 +705,7 @@ def table_repair(executor_for, plan, table, source_node_name, target_node_names=
             continue
 
         synced, message = spock_operations.table_wait_for_sync(
-            executor, plan, target, subscription, table
+            executor, plan, target, subscription, _qualified(table)
         )
         if not synced:
             problems.append(

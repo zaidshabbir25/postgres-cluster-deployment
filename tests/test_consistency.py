@@ -9,6 +9,8 @@ no tables; its workspace was root's; and a node that could not be read was
 reported as a node with every object missing.
 """
 
+import pytest
+
 from aspects import consistency
 from aspects import pg_server_management as pg
 from aspects.cluster_model import ClusterPlan, Host, Node, ROLE_SPOCK
@@ -356,6 +358,51 @@ def test_repair_with_truncate_still_names_the_subscription(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "OK n2 via sub_n1_n2" in out
     assert "public.rows resynced from n1" in out
+
+
+# ---------------------------------------------------------------------------
+# names PostgreSQL would fold to lower case
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("given, sql", [
+    ("public.rows", "public.rows"),
+    ("rows", "public.rows"),
+    ("public.Orders", 'public."Orders"'),
+    ('public."Orders"', 'public."Orders"'),
+    ('"My Schema"."a.b"', '"My Schema"."a.b"'),
+    ('public.we"ird', 'public."we""ird"'),
+])
+def test_a_table_name_is_taken_as_the_catalog_has_it(given, sql):
+    assert consistency._qualified(given) == sql
+
+
+def test_a_mixed_case_table_is_compared_and_repaired_under_its_own_name():
+    plan, executor_for, executor = merge_cluster()
+    executor.replies = {"pg_index": (True, '"Id"\n')}
+
+    ok, report = consistency.table_repair(executor_for, plan, "public.Orders",
+                                          "n1", truncate=False)
+    consistency.table_repair(executor_for, plan, "public.Orders", "n1")
+
+    assert ok is True, report
+    assert any("relname = " in c and "Orders" in c and '"Orders"' not in c
+               for c in executor.commands), "the catalog has the bare name"
+    data = [c for c in executor.commands if "string_agg" in c or "INSERT" in c
+            or "sub_resync_table" in c]
+    assert data and all('public."Orders"' in c for c in data)
+    assert any('ON CONFLICT ("Id")' in c for c in data)
+
+
+def test_a_table_that_is_not_there_is_not_called_keyless():
+    plan = two_nodes()
+    executor_for, executor = per_node({})
+    executor.replies = {"to_regclass": (True, "f\n")}
+
+    ok, report = consistency.table_diff(executor_for, plan, "public.nosuch")
+
+    assert ok is False
+    assert report["problems"] == ["public.nosuch does not exist on n1"]
 
 
 # ---------------------------------------------------------------------------

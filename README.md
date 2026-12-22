@@ -1894,6 +1894,9 @@ lists at most 5000 rows per differing bucket; a bucket past that is reported
 as capped, with the `--buckets` value to rerun with, rather than passed off
 as the whole list.
 
+Table names are taken as the catalog has them: `public.Orders` is the table
+`"Orders"`.
+
 `diff schema` compares columns (with their full type, default and nullability),
 indexes, constraints and functions, leaving out functions that belong to an
 extension.
