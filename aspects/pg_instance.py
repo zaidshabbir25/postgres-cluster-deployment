@@ -17,7 +17,8 @@ identically whichever layer runs it.
 
 import shlex
 
-from aspects import auth_setup, patroni_management, pg_server_management
+from aspects import (auth_setup, data_root, patroni_management,
+                     pg_server_management)
 
 #: Where the postmaster's own early output lands before logging_collector
 #: takes over; also what `logs` falls back to.
@@ -96,10 +97,8 @@ def initialise(executor, plan, node, run_logger=None):
     superuser password is set by initdb itself, so the very first TCP
     connection with the .pgpass that auth_setup wrote already works.
     """
-    parent = node.data_dir.rstrip("/").rsplit("/", 1)[0] or "/"
-    executor.run(f"mkdir -p {shlex.quote(parent)}", node=node.name)
-    executor.run(f"chown {plan.db_user}:{plan.db_user} {shlex.quote(parent)}",
-                 node=node.name)
+    data_root.claim(executor, data_root.parent_of(node), plan.db_user,
+                    node=node.name)
     pg_server_management.init_cluster(
         executor, node.bin_dir, node.data_dir, plan.db_user,
         guc_parameters=parameters(plan, node), node=node.name,

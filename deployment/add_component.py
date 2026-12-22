@@ -28,7 +28,8 @@ such rather than reinstalled — so a half-finished run can simply be repeated.
 
 import time
 
-from aspects import patroni_management, pg_extensions, pg_instance, state
+from aspects import (data_root, patroni_management, pg_extensions, pg_instance,
+                     state)
 from aspects.logging_setup import RunLogger, new_run_id
 from aspects.ssh_executor import build_executor
 
@@ -149,6 +150,9 @@ def add(cluster_name, components, db_password=None, restart=False,
             )
             pg_extensions.build_on_host(executor, plan, host, additions,
                                         run_logger=log)
+            # pgedge-ace ships the data root as its own; take it back.
+            data_root.claim(executor, plan.data_root, plan.db_user,
+                            node=host.name)
         log.step_end("passed", f"{len(plan.hosts)} host(s)")
 
         # --- 2. shared_preload_libraries ------------------------------

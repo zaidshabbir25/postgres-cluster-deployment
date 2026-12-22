@@ -24,6 +24,7 @@ from aspects import (
     platform_detect,
     state,
 )
+from aspects import data_root as data_root_owner
 from aspects.logging_setup import RunLogger, new_run_id
 from aspects.ssh_executor import build_executor
 from deployment import topology
@@ -38,6 +39,7 @@ CONFIG_PATHS = (
     "/etc/profile.d/pgcluster.sh",
     "/etc/profile.d/pgedge-source.sh",
     "/tmp/pgcluster",
+    data_root_owner.TMPFILES_RULE,
 )
 
 

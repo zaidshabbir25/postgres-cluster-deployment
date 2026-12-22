@@ -153,6 +153,14 @@ GUC does not exist until the library is loaded, so it is set by `LOAD` +
 `ALTER SYSTEM` in one psql session (`pg_server_management.psql_session`);
 `CREATE EXTENSION` alone does not load it.
 
+**Data root ownership.** `/var/lib/pgedge` is also a directory the `pgedge-ace`
+package ships, as `pgedge:pgedge`, so installing or upgrading it locks Patroni
+out: nothing fails until the next restart or failover, when PostgreSQL will not
+start. `aspects/data_root.claim` takes the directory back and leaves a
+`tmpfiles.d` rule that does the same after a manual `dnf upgrade`. Call it after
+any package operation, and never `chown -R` the data root: ACE's own directory
+is inside it.
+
 **Patroni's live config.** `bootstrap.dcs` is read once, when a scope is
 created. Anything afterwards — permanent slots, synchronous settings — goes
 through `patronictl edit-config`. Changes to survivors of a removal use

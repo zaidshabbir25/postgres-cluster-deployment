@@ -33,7 +33,7 @@ except ImportError as exc:  # pragma: no cover - dependency guard
         "  pip install -r requirements.txt"
     ) from exc
 
-from aspects import (auth_setup, etcd_management, failover_callback,
+from aspects import (auth_setup, data_root, etcd_management, failover_callback,
                      pg_extensions, pg_server_management, service_management)
 
 CONFIG_DIR = "/etc/patroni"
@@ -711,12 +711,14 @@ def write_config(executor, plan, node, run_logger=None):
     executor.run(f"chmod 750 {CONFIG_DIR}", node=node.name)
 
     # Patroni's own data dir must exist and belong to postgres before bootstrap;
-    # initdb refuses to run into a root-owned directory.
-    parent = node.data_dir.rstrip("/").rsplit("/", 1)[0] or "/"
-    executor.run(f"mkdir -p {shlex.quote(parent)}", node=node.name)
+    # initdb refuses to run into a root-owned directory. Never chown -R the
+    # parent: it holds the other nodes, and ACE's directory.
+    data_root.claim(executor, data_root.parent_of(node), plan.db_user,
+                    node=node.name)
     executor.run(f"mkdir -p {shlex.quote(node.data_dir)}", node=node.name)
     executor.run(
-        f"chown -R {plan.db_user}:{plan.db_user} {shlex.quote(parent)}",
+        f"chown -R {plan.db_user}:{plan.db_user} "
+        f"{shlex.quote(node.data_dir)}",
         node=node.name,
     )
     executor.run(f"chmod 700 {shlex.quote(node.data_dir)}", node=node.name)

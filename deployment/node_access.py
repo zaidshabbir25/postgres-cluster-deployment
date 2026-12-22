@@ -17,7 +17,7 @@ import subprocess
 import sys
 
 from aspects import package_management, pg_server_management as pg
-from aspects import patroni_management, platform_detect, state
+from aspects import data_root, patroni_management, platform_detect, state
 from aspects.ssh_executor import build_executor, REPO_ROOT
 
 
@@ -572,6 +572,9 @@ def _package_action(cluster_name, packages, selector, action, db_password,
                                 "failures": [f[0] for f in failures]})
                 for name, detail in failures:
                     problems.append(f"{host_name}: {name} — {detail[:200]}")
+            # pgedge-ace ships the data root as its own; take it back.
+            data_root.claim(executor, plan.data_root, plan.db_user,
+                            node=host_name)
             if run_logger:
                 run_logger.info(f"    {host_name}: {action} completed")
     finally:

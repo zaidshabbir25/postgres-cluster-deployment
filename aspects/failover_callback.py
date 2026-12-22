@@ -150,9 +150,13 @@ def install(executor, plan, node, spock_name=None, run_logger=None):
         path, render(plan, node, spock_name=spock_name),
         owner=plan.db_user, mode="750", node=node.name,
     )
+    # The file, not its directory: pgedge packages own /var/log/pgedge and take
+    # it back on every install, and a callback that cannot open its log exits
+    # before it retargets a single peer.
+    log = shlex.quote(log_path(node.name))
     executor.try_run(
-        f"mkdir -p /var/log/pgedge && "
-        f"chown {plan.db_user}:{plan.db_user} /var/log/pgedge",
+        f"mkdir -p /var/log/pgedge && touch {log} && "
+        f"chown {plan.db_user}:{plan.db_user} {log}",
         node=node.name,
     )
     if run_logger:

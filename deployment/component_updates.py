@@ -18,7 +18,8 @@ a few version probes.
 
 import time
 
-from aspects import (component_updates, pg_extensions, platform_detect, state)
+from aspects import (component_updates, data_root, pg_extensions,
+                     platform_detect, state)
 from aspects.logging_setup import RunLogger, new_run_id
 from deployment import node_access, spock_rebuild
 
@@ -204,6 +205,9 @@ def _upgrade_packages(plan, component, log):
                          "--only-upgrade")
             ok, output = executor.try_run(
                 f"{verb} {component.package_name}", node=host.name, timeout=3600)
+            # pgedge-ace ships the data root as its own; take it back.
+            data_root.claim(executor, plan.data_root, plan.db_user,
+                            node=host.name)
             if ok:
                 upgraded.append(host.name)
                 log.info(f"    {host.name}: upgraded {component.package_name}")
