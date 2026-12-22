@@ -15,7 +15,7 @@
     "newest 3.6.x tag)."
   ],
   "repositories": {
-    "spock": "https://github.com/pgEdge/spock-priv.git",
+    "spock": "https://github.com/pgEdge/spock.git",
     "lolor": "https://github.com/pgEdge/lolor.git",
     "snowflake": "https://github.com/pgEdge/snowflake.git",
     "ace": "https://github.com/pgEdge/ace.git",
