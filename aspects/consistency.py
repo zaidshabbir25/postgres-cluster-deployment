@@ -367,7 +367,9 @@ def _bucket_rows(executor, plan, node, table, pk_columns, buckets, bucket,
     """
     bucket_expr = _bucket_expr(_key_expr(pk_columns), buckets)
     order = ", ".join(f"{ROW}.{c}" for c in pk_columns)
-    filter_clause = f"AND {where} " if where else ""
+    # Parenthesised: in "bucket = 3 AND id = 5 OR id = 7" the OR would escape
+    # the bucket and list the row once for every bucket drilled into.
+    filter_clause = f"AND ({where}) " if where else ""
 
     result = pg.dict_rows(
         executor, node.bin_dir, node.pg_port, plan.db_user,

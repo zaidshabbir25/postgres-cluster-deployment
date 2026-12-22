@@ -254,6 +254,24 @@ def test_the_workspace_belongs_to_the_database_user_who_runs_ace():
 
 
 # ---------------------------------------------------------------------------
+# a --where with an OR stays inside its bucket
+# ---------------------------------------------------------------------------
+
+
+def test_a_where_with_an_or_does_not_escape_the_bucket():
+    """Without parentheses `bucket = 0 AND id = 5 OR id = 7` returns row 7 for
+    every bucket drilled into, and it is listed that many times."""
+    plan, executor_for, executor = merge_cluster()
+
+    consistency.table_diff(executor_for, plan, "public.rows",
+                           where="id = 5 OR id = 7")
+
+    drills = [c for c in executor.commands if "LIMIT" in c]
+    assert drills
+    assert all("AND (id = 5 OR id = 7) " in c for c in drills)
+
+
+# ---------------------------------------------------------------------------
 # `diff repair` reports a merge, which goes through no subscription
 # ---------------------------------------------------------------------------
 
