@@ -630,7 +630,7 @@ def checkout(executor, spec, ref, node=None):
     executor.run_detached(
         f"rm -rf {shlex.quote(target)} && "
         f"git clone --branch {shlex.quote(ref)} --depth 1 "
-        f"{repo} {shlex.quote(target)}",
+        f"{shlex.quote(repo)} {shlex.quote(target)}",
         node=node, message=f"clone {spec.name}@{ref}", timeout=900,
     )
     _, revision = executor.try_run(

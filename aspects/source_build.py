@@ -297,7 +297,7 @@ def fetch_spock_source(executor, branch="main", node=None):
     executor.run(f"rm -rf {shlex.quote(spock_dir)}", node=node)
     executor.run(
         f"git clone --branch {shlex.quote(branch)} --depth 1 "
-        f"{spock_repo} {shlex.quote(spock_dir)}",
+        f"{shlex.quote(spock_repo)} {shlex.quote(spock_dir)}",
         node=node, message=f"clone spock@{branch}",
     )
     _, revision = executor.try_run(
@@ -324,7 +324,8 @@ def fetch_spock_ref(executor, ref, node=None, checkout_dir=None):
     executor.run(f"mkdir -p {BUILD_ROOT}", node=node)
     executor.run(f"rm -rf {shlex.quote(spock_dir)}", node=node)
     executor.run(
-        f"git clone --depth 1 {spock_repo} {shlex.quote(spock_dir)}",
+        f"git clone --depth 1 {shlex.quote(spock_repo)} "
+        f"{shlex.quote(spock_dir)}",
         node=node, message="clone spock",
     )
     executor.run(

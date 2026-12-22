@@ -9,7 +9,7 @@ place, which is how pgEdge's own tooling switches channels.
 from aspects import platform_detect
 from aspects.prereq_setup import _wait_for_apt_lock
 
-RHEL_REPO_RPM = "https://dnf.pgedge.com/reporpm/pgedge-release-latest.noarch.rpm"
+RHEL_REPO_RPM = "https://downloads.pgedge.com/reporpm/pgedge-release-latest.noarch.rpm"
 DEB_REPO_DEB = "https://apt.pgedge.com/repodeb/pgedge-release_latest_all.deb"
 
 VALID_CHANNELS = ("release", "staging", "daily")
@@ -43,6 +43,18 @@ def _configure_rhel(executor, channel, node=None):
             node=node,
             message=f"switch repo channel to {channel}",
         )
+
+    # The release RPM now ships the [pgedge] and [pgedge-noarch] sections
+    # DISABLED (enabled=0): the repo needs a client certificate, and an
+    # unreachable repo would break every dnf transaction on the host. Enable
+    # them so the pgEdge packages become visible. The certificate must already
+    # be installed (/etc/pki/pgedge/client.crt + client.key, placed by
+    # pgedge-subscription-manager) or the makecache below fails.
+    executor.run(
+        f"sed -i 's|^enabled=0|enabled=1|' {RHEL_REPO_FILE}",
+        node=node,
+        message="enable the pgEdge repositories",
+    )
 
     executor.try_run("dnf clean expire-cache", node=node)
     executor.run("dnf makecache -q", node=node, message="dnf makecache")

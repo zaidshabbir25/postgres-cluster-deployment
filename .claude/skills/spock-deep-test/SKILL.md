@@ -8,7 +8,10 @@ description: |
   sequences, no-primary-key and partitioned tables, apply-side exceptions
   and recovery, a peer down while the others write, concurrent pgbench on
   every node, replication-set filtering, repair mode, read-only mode,
-  table resync, and a full restore. Use when asked to test, exercise,
+  table resync, the monitoring views (lag_tracker, node/subscription
+  status and stats, events), skipping and discarding a stuck transaction,
+  the node, replication-set and subscription management functions, and a
+  full restore. Use when asked to test, exercise,
   stress or find bugs in Spock, replication, MMR, conflicts, DDL
   replication or the mesh on the running cluster or "my cluster". It
   stops a peer briefly and writes conflicting rows on purpose. Do not run
@@ -101,6 +104,51 @@ Activate the virtualenv first (`source venv/bin/activate`).
   `SHOW track_commit_timestamp`; `SELECT pg_current_wal_lsn()`;
   `SELECT slot_name, active, pg_wal_lsn_diff(pg_current_wal_lsn(),
   confirmed_flush_lsn) AS behind FROM pg_replication_slots`.
+- Monitoring views (Spock's own, in the `spock` schema, current database; a
+  view that is missing means an older Spock — note the version, do not fail
+  the run): `SELECT * FROM spock.node_status` (one row:
+  `subscriptions_enabled` vs `subscriptions_replicating`,
+  `workers_restart_pending`, `apply_paused`, `readonly_mode`,
+  `extension_update_pending`, `pending_exceptions`, `max_retained_wal_bytes`,
+  `max_replication_lag`, `last_error_event_time`); `SELECT * FROM
+  spock.subscription_status` (per subscription: `status` —
+  replicating/initializing/starting/down/disabled — `worker_status`,
+  `replication_lag`/`replication_lag_bytes`, `skip_lsn`,
+  `in_exception_handling`, `pending_exception_lsn`, `last_error_message`,
+  `time_since_last_message`); `SELECT * FROM spock.subscription_stats`
+  (counters that survive worker restarts: `xacts_applied`, `xacts_skipped`,
+  `xacts_discarded`, `apply_errors`, `n_conflict`, `n_dca`, `worker_failures`);
+  `SELECT * FROM spock.lag_tracker` (one row per provider/subscriber pair:
+  `replication_lag_bytes`, `replication_lag`, `commit_timestamp`,
+  `received_lsn` — updates only when data arrives, so during an outage read
+  `time_since_last_message` from `subscription_status` instead); `SELECT *
+  FROM spock.slot_status` (on the PROVIDER: `active`, `state`,
+  `retained_wal_bytes`, `pending_wal_bytes`, `replay_lag`, `wal_status`,
+  `catalog_xmin_age`); `SELECT * FROM spock.worker_status` (`worker_type`,
+  `worker_status`, `wait_event`, `blocked_by_pids`, `blocking_query`);
+  `SELECT * FROM spock.system_status` (host: disk free, load, connections,
+  archiver); `SELECT * FROM spock.settings` (the replication GUCs with source
+  and restart-pending); `SELECT * FROM spock.events ORDER BY event_id DESC
+  LIMIT 20` (ring buffer: node/subscription/worker/sync/slot lifecycle,
+  `transaction_skipped` and `transaction_discarded`, with `severity`);
+  `SELECT * FROM spock.node_report()` and `spock.node_report(200)` (the whole
+  picture as text). `spock.reset_subscription_stats()` and
+  `spock.reset_events()` are superuser-only.
+- Management functions worth calling directly (signatures and defaults live
+  in spock's `docs/spock_functions/`): `spock.node_info()`,
+  `spock_version()`, `spock_version_num()`, `spock_max_proto_version()` /
+  `spock_min_proto_version()` (these four are in the public schema, no
+  `spock.` prefix); `spock.node_alter(location, country, info_patch)`,
+  `spock.node_refresh_info()`, `spock.node_add_interface(node, name, dsn)` /
+  `spock.node_drop_interface(node, name)`; `spock.sub_alter_skiplsn(sub,
+  lsn)` (sets `sub_skip_lsn` to skip a stuck transaction),
+  `spock.sub_alter_sync(sub, truncate)`, `spock.sub_alter_interface(sub,
+  interface)`, `spock.table_wait_for_sync(sub, table)`,
+  `spock.wait_slot_confirm_lsn(NULL, NULL)` (run on the provider before
+  waiting for a sync); `spock.repset_add_table(set, table, synchronize_data,
+  columns, row_filter, include_partitions)`, `spock.repset_add_seq`,
+  `spock.reserved_object_add(name, kind, ...)` /
+  `spock.reserved_object_remove(name, kind)`.
 
 Practical: give every object you create the prefix `deep_` in a schema of
 its own, so cleanup is one `DROP SCHEMA ... CASCADE` through
@@ -195,15 +243,93 @@ scenario whose cleanup you cannot complete.
     write ten thousand rows on its provider, `service restart --component
     postgres` on the subscriber, enable the subscription with immediate:
     everything arrives, once, in order, no duplicates.
-15. **Logs.** `service logs --component postgres` on every Spock node:
+15. **Monitoring views tell the truth.** On every Spock node query
+    `spock.node_status`, `spock.subscription_status`,
+    `spock.subscription_stats`, `spock.lag_tracker`, `spock.worker_status`,
+    `spock.system_status` and `spock.settings`, and `spock.slot_status` on
+    each provider. Cross-check them against what you measured elsewhere:
+    `subscriptions_replicating` must equal the real count from scenario 1;
+    `lag_tracker.replication_lag_bytes` and `slot_status.retained_wal_bytes`
+    must track the backlog you saw build and drain in scenarios 8 and 9 (run
+    this during a peer outage if you can, so a non-zero lag is visible);
+    `node_status.readonly_mode` and `apply_paused` must read false at rest;
+    `subscription_stats.n_conflict` must be at least the conflicts scenario 4
+    and 8 caused. `spock.events` must carry the lifecycle of what you did
+    (subscription_disabled/enabled, worker_failed, sync_started). Run
+    `spock.node_report()` once per node. Any view absent is a version note;
+    any view that disagrees with the ground truth is a finding (bug in Spock
+    or in this tool's status, say which and how you know).
+16. **Skip and discard a stuck transaction.** This is the data-loss corner,
+    so verify with `diff` and repair afterwards. Reuse the apply-error setup
+    from scenario 10 (a constraint that exists on one subscriber only, then a
+    write on a peer that violates it). Two mechanisms, run both:
+    (a) **Discard** — with `spock.exception_behaviour` set so a failing
+    transaction is dropped and the subscription continues (confirm the GUC's
+    value first; do not change a node's configured behaviour by hand, only
+    observe it, or set it through `db guc-set`/`db guc-reset` and put it
+    back), cause the error and confirm the subscription keeps replicating
+    later transactions, `subscription_stats.xacts_discarded` increments, a
+    `transaction_discarded` event appears, and the offending row is in
+    `spock.exception_log`. (b) **Skip** — with the behaviour that stops the
+    subscription on error, cause the error, read `pending_exception_lsn` from
+    `subscription_status`, call `spock.sub_alter_skiplsn(sub, lsn)` to set
+    `sub_skip_lsn`, re-enable the subscription, and confirm the stuck
+    transaction is skipped: `xacts_skipped` increments, a
+    `transaction_skipped` event appears, `sub_skip_lsn` returns to `0/0`, and
+    replication resumes on the backlog behind it. The skipped row is now
+    missing on that node — prove it with `diff table`, then repair with
+    `spock sub-resync-table` and confirm clean. Report skip as a
+    deliberately lossy operator tool, not a bug.
+17. **Node identity and metadata.** `spock.node_info()` on every node
+    (`node_id`, `sysid`, `dbname`, `replication_sets`, `location`, `country`,
+    `info`) — the ids must differ, the sysids must differ, the dbname must
+    match the plan. `spock_version()`, `spock_version_num()` and
+    `spock_max_proto_version()`/`spock_min_proto_version()` on every node
+    (same build everywhere). `spock.node_alter()` on one node to set a
+    `location`/`country` and merge an `info` patch; confirm it reaches the
+    direct subscribers (`spock.node` on the peers), and
+    `spock.node_refresh_info()` pulls a peer's refreshed metadata. Round-trip
+    `spock.node_add_interface(node, 'deep_if', <same dsn>)` then
+    `spock.sub_alter_interface` is exercised in scenario 19; here just
+    confirm the interface shows in `spock.node_interface` and
+    `spock.node_drop_interface` removes it. Do not `node_create`/`node_drop`
+    — that dismantles the mesh.
+18. **Replication-set management in full.** Beyond scenario 11's membership
+    check: `repset_create deep_nodel` with `replicate_delete=false`, add a
+    table, confirm an INSERT and UPDATE replicate but a DELETE does not, then
+    `repset_alter` to turn delete back on and confirm it now does.
+    `repset_add_table` with a `columns` projection (only the listed columns
+    arrive on the subscriber) and with a `row_filter` (only matching rows
+    arrive). `repset_add_seq` with `synchronize_data` and confirm the
+    sequence value lands. `include_partitions` on a partitioned table adds
+    the partitions. `reserved_object_add('deep_reserved','schema', ...)` then
+    `reserved_object_remove` round-trips, and confirm a built-in row (spock,
+    lolor, snowflake) cannot be removed. Drop every set and object you made.
+19. **Subscription management in full.** `spock.sub_alter_sync`/
+    `sub_alter_options`: set `apply_delay` to a few seconds on one
+    subscription, confirm rows arrive delayed by that much, then reset to
+    zero. `sub_alter_interface` to switch that subscription to the
+    `deep_if` interface from scenario 17 and back to the original, confirming
+    `sub_show_status` stays replicating across the switch. Confirm
+    `sub_disable`/`sub_enable` with `immediate` true stops/starts at once and
+    with false at transaction end. Confirm the forwarding rule: at most one
+    enabled subscription on a node may forward, so enabling a second with
+    forwarding active must fail (observe the error, then leave the node as it
+    was). `sub_show_table`/`table_wait_for_sync`/`wait_slot_confirm_lsn` are
+    the tools to lean on while waiting. Remove `deep_if` if scenario 17 left
+    it.
+20. **Logs.** `service logs --component postgres` on every Spock node:
     list every ERROR, FATAL, PANIC and every conflict line, and say which
     were expected from the scenarios above.
-16. **Restore and verify.** Every `deep_` object, repset, extra index and
+21. **Restore and verify.** Every `deep_` object, repset, extra index and
     pgbench dropped on every node (`replicate_ddl` plus a count of
-    `deep_%` in `pg_namespace` and `spock.tables` on every node),
+    `deep_%` in `pg_namespace` and `spock.tables` on every node), every
+    reserved object and extra interface (`deep_if`) removed, `sub_skip_lsn`
+    back to `0/0` and no subscription in exception handling,
     subscriptions all replicating, lag zero, GUCs back to what step 1
-    recorded, read-only off, diff all clean, `--health_check spock`
-    passing, status exits zero. Anything you could not restore goes at
+    recorded (including `spock.exception_behaviour` if scenario 16 changed
+    it), apply not paused, read-only off, diff all clean, `--health_check
+    spock` passing, status exits zero. Anything you could not restore goes at
     the top of the report.
 
 ## 3. The report

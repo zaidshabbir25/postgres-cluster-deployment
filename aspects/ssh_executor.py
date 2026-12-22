@@ -80,6 +80,50 @@ class SSHExecutor:
     # Connection lifecycle
     # ------------------------------------------------------------------
 
+    def _apply_host_key_policy(self, client):
+        """Verify the host's SSH identity, per PG_CLUSTER_SSH_HOST_KEY_CHECKING.
+
+        Default ("accept-new"): trust a host not seen before and remember its
+        key, but refuse one whose key has *changed* since -- OpenSSH's
+        StrictHostKeyChecking=accept-new. A changed key is the on-path (MITM)
+        case paramiko raises BadHostKeyException for, which connect() turns into
+        a hard failure instead of silently trusting it. "yes"/"strict" also
+        refuses an unknown host, so known_hosts must already list it. "no"/"off"
+        disables checking entirely -- the old blind-trust behaviour -- for
+        throwaway or air-gapped setups that explicitly opt into it.
+
+        Previously this was an unconditional AutoAddPolicy with no known_hosts
+        loaded, so every key was trusted on sight and a changed key went
+        unnoticed -- the one genuinely MITM-able point in a tool that runs every
+        command as root over this transport and sends DB passwords across it.
+        """
+        mode = os.environ.get(
+            "PG_CLUSTER_SSH_HOST_KEY_CHECKING", "accept-new").strip().lower()
+        if mode in ("no", "off", "false", "0"):
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            return
+        # Load known_hosts so a changed key is detected. Pointing load_host_keys
+        # at a writable file also lets AutoAddPolicy persist newly seen keys
+        # there, so a later run can detect a change against them.
+        known = Path(os.environ.get("PG_CLUSTER_SSH_KNOWN_HOSTS")
+                     or Path.home() / ".ssh" / "known_hosts")
+        try:
+            known.parent.mkdir(parents=True, exist_ok=True)
+            known.touch(exist_ok=True)
+            client.load_host_keys(str(known))
+        except OSError:
+            # known_hosts unreadable/unwritable: fall back to the read-only
+            # system keys. Changed-key detection still works; new keys just are
+            # not persisted for next time.
+            try:
+                client.load_system_host_keys()
+            except Exception:
+                pass
+        if mode in ("yes", "strict", "true", "1"):
+            client.set_missing_host_key_policy(paramiko.RejectPolicy())
+        else:  # "accept-new" (default); an unrecognised value gets this too
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+
     def connect(self):
         """Open the SSH connection, retrying transient failures."""
         if self._client:
@@ -89,7 +133,7 @@ class SSHExecutor:
                 pass
 
         client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        self._apply_host_key_policy(client)
 
         pkey = None
         use_agent = True
@@ -166,6 +210,22 @@ class SSHExecutor:
                     f"  Or name the key to use:    "
                     f"export PG_CLUSTER_SSH_KEY=/path/to/key\n"
                     f"  Or set key_file for this host in the inventory."
+                ) from exc
+            except paramiko.BadHostKeyException as exc:
+                # The server's key does not match the one in known_hosts.
+                # Retrying cannot help, and connecting anyway is exactly the
+                # on-path interception this check exists to stop.
+                raise ConnectionError(
+                    f"Host key verification failed for "
+                    f"{self.username}@{self.host}:{self.port}: the key the "
+                    f"server presented does not match the one recorded in "
+                    f"known_hosts. Either the host was rebuilt and its old key "
+                    f"is stale, or the connection is being intercepted — "
+                    f"refusing to connect.\n"
+                    f"  If the host was legitimately rebuilt:  "
+                    f"ssh-keygen -R {self.host}\n"
+                    f"  To require pre-known hosts / change the policy:  "
+                    f"export PG_CLUSTER_SSH_HOST_KEY_CHECKING=accept-new|yes|no"
                 ) from exc
             except Exception as exc:
                 last_exc = exc
