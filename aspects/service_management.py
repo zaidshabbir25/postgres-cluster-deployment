@@ -30,6 +30,20 @@ def start(executor, unit, node=None, enable=True):
     return executor.try_run(f"systemctl {verb} {shlex.quote(unit)}", node=node)
 
 
+def process_pattern(text):
+    """A quoted `pkill -f` / `pgrep -f` pattern for this literal text.
+
+    -f searches whole command lines, and ours travels inside `sudo bash -c
+    '<command>'`, so a plain pattern finds the very shell that carries it:
+    pkill kills its own session, which reads as a dropped connection, and
+    pgrep always finds something. Putting the first character in brackets
+    still matches the text, but no longer matches the pattern itself.
+    """
+    escaped = "".join("\\" + c if c in r".[]{}()*+?^$|" + "\\" else c
+                      for c in text[1:])
+    return shlex.quote(f"[{text[0]}]{escaped}")
+
+
 def stop(executor, unit, node=None):
     return executor.try_run(f"systemctl stop {shlex.quote(unit)}", node=node)
 

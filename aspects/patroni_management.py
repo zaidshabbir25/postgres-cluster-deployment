@@ -995,7 +995,9 @@ def stop(executor, node_name):
     """Stop a node's Patroni instance without triggering a failover storm."""
     service_management.stop(executor, unit_name(node_name), node=node_name)
     executor.try_run(
-        f"pkill -f 'patroni {config_path(node_name)}' 2>/dev/null || true",
+        f"pkill -f "
+        f"{service_management.process_pattern('patroni ' + config_path(node_name))}"
+        f" 2>/dev/null || true",
         node=node_name,
     )
 
@@ -1038,7 +1040,9 @@ def is_running(executor, node, systemd=None):
         return False, f"{unit} is {state or 'unknown'}"
 
     ok, _ = executor.try_run(
-        f"pgrep -f {shlex.quote('patroni ' + node.config_file)} >/dev/null 2>&1",
+        f"pgrep -f "
+        f"{service_management.process_pattern('patroni ' + node.config_file)}"
+        f" >/dev/null 2>&1",
         node=node.name,
     )
     return ok, "patroni process running" if ok else "no patroni process is running"

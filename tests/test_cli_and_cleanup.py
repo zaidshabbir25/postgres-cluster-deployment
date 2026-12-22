@@ -172,7 +172,7 @@ def test_wipe_hosts_removes_every_patroni_unit_it_finds(monkeypatch, tmp_path):
     assert executor.ran("systemctl disable --now patroni-n2s1.service")
     assert executor.ran("rm -rf /var/lib/pgedge")
     assert executor.ran("rm -rf /etc/patroni")
-    assert executor.ran("pkill -f '/etc/patroni/'")
+    assert executor.ran("pkill -f '[/]etc/patroni/'")
 
 
 def test_wipe_hosts_survives_an_unreachable_host(monkeypatch):

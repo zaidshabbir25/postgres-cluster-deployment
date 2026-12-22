@@ -22,6 +22,7 @@ from aspects import (
     patroni_management,
     pg_instance,
     platform_detect,
+    service_management,
     state,
 )
 from aspects import data_root as data_root_owner
@@ -153,11 +154,15 @@ def wipe_hosts(hosts, data_root=None, db_user="postgres", purge_packages=False,
                 executor.try_run(f"systemctl disable --now {unit} 2>/dev/null || true",
                                  node=host.name)
                 executor.try_run(f"rm -f /etc/systemd/system/{unit}", node=host.name)
-            executor.try_run("pkill -f '/etc/patroni/' 2>/dev/null || true", node=host.name)
+            executor.try_run(
+                f"pkill -f {service_management.process_pattern('/etc/patroni/')} "
+                f"2>/dev/null || true", node=host.name)
 
             # --- PostgreSQL left behind by a half-bootstrapped node -------
             executor.try_run(
-                f"pkill -f 'postgres -D {data_root}' 2>/dev/null || true", node=host.name
+                f"pkill -f "
+                f"{service_management.process_pattern('postgres -D ' + data_root)} "
+                f"2>/dev/null || true", node=host.name
             )
 
             # --- etcd -----------------------------------------------------

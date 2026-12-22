@@ -153,7 +153,9 @@ def run_logged(executor, command, message, node=None, timeout=3600,
             break
         elapsed = int(time.monotonic() - started)
         if elapsed > timeout:
-            executor.try_run(f"pkill -f {shlex.quote(command[:60])}", node=node)
+            executor.try_run(
+                f"pkill -f {service_management.process_pattern(command[:60])}",
+                node=node)
             raise TimeoutError(
                 f"[{getattr(executor, 'host', node)}] {message} still running "
                 f"after {timeout}s; see {log} on the host")
