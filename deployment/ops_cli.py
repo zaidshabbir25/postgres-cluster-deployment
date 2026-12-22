@@ -1086,6 +1086,10 @@ def cmd_diff(args):
         if action == "repair":
             if not args.yes:
                 print(
+                    f"This MERGES {args.source}'s rows into {args.table} on "
+                    f"the target nodes: missing and different rows are "
+                    f"written, rows that exist only on a target are kept."
+                    if args.no_truncate else
                     f"This OVERWRITES {args.table} on the target nodes with "
                     f"{args.source}'s copy. Rows that exist only on a target "
                     f"are lost."
@@ -1105,12 +1109,18 @@ def cmd_diff(args):
                 print(json.dumps(payload, indent=2, default=str))
             else:
                 for entry in payload.get("results", []):
+                    # A merge writes the rows itself, through no subscription,
+                    # and says what it did instead.
+                    how = (f"via {entry['subscription']}"
+                           if entry.get("subscription")
+                           else f"— {entry.get('output', '')}")
                     print(f"  {'OK' if entry['ok'] else 'FAILED'} "
-                          f"{entry['node']} via {entry['subscription']}")
+                          f"{entry['node']} {how}")
                 for problem in payload.get("problems", []):
                     print(f"  PROBLEM {problem}")
                 if ok:
-                    print(f"\nOK: {args.table} resynced from {args.source}. "
+                    done = "merged" if args.no_truncate else "resynced"
+                    print(f"\nOK: {args.table} {done} from {args.source}. "
                           f"Verify with: diff table {args.table}")
             return EXIT_OK if ok else EXIT_FAIL
 

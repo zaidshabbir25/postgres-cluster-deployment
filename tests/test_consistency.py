@@ -251,3 +251,39 @@ def test_the_workspace_belongs_to_the_database_user_who_runs_ace():
 
     workspace = f"{regression.REGRESSION_ROOT}/ace"
     assert any(f"chown -R {plan.db_user} {workspace}" in c for c in executor.commands)
+
+
+# ---------------------------------------------------------------------------
+# `diff repair` reports a merge, which goes through no subscription
+# ---------------------------------------------------------------------------
+
+
+def run_repair(monkeypatch, *flags):
+    from deployment import cli, ops_cli
+
+    plan, executor_for, _ = merge_cluster()
+    monkeypatch.setattr(ops_cli, "_load", lambda args: (plan, {}))
+    monkeypatch.setattr(ops_cli.node_access, "executor_pool",
+                        lambda plan: (executor_for, {}))
+    monkeypatch.setattr(consistency.spock_operations, "table_wait_for_sync",
+                        lambda *a, **k: (True, ""))
+    args = cli.build_parser().parse_args(
+        ["diff", "repair", "public.rows", "--source", "n1", "--yes", *flags])
+    return ops_cli.cmd_diff(args)
+
+
+def test_repair_without_truncate_prints_what_was_merged(monkeypatch, capsys):
+    """It merged the rows and then died on a KeyError printing the result."""
+    assert run_repair(monkeypatch, "--no-truncate") == 0
+
+    out = capsys.readouterr().out
+    assert "OK n2 — 2 row(s) merged; 1 row(s) only on n2 kept" in out
+    assert "public.rows merged from n1" in out
+
+
+def test_repair_with_truncate_still_names_the_subscription(monkeypatch, capsys):
+    assert run_repair(monkeypatch) == 0
+
+    out = capsys.readouterr().out
+    assert "OK n2 via sub_n1_n2" in out
+    assert "public.rows resynced from n1" in out
