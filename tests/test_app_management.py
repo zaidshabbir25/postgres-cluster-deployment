@@ -77,3 +77,12 @@ def test_someone_elses_table_without_a_key_is_not_reported_as_ours():
         "relreplident": (True, "public\x1ftheirs\x1fd\n")})
 
     assert report["warnings"] == []
+
+
+def test_the_sample_data_is_sql_postgres_accepts():
+    """str.format leaves %% as it is, and `integer %% integer` is an error:
+    the sample workload never installed."""
+    _, _, executor = install("sample")
+
+    data = next(c for c in executor.commands if "INSERT INTO customers" in c)
+    assert "%%" not in data and "g % 3" in data

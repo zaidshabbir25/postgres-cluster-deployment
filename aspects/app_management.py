@@ -65,19 +65,19 @@ INSERT INTO customers (id, name, email, region)
 SELECT {offset} + g,
        'customer-' || ({offset} + g),
        'c' || ({offset} + g) || '@example.test',
-       (ARRAY['emea','apac','amer'])[1 + (g %% 3)]
+       (ARRAY['emea','apac','amer'])[1 + (g % 3)]
 FROM generate_series(1, {rows}) g
 ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO orders (id, customer_id, total_cents, status)
-SELECT {offset} + g, {offset} + g, (g * 997) %% 50000,
-       (ARRAY['new','paid','shipped'])[1 + (g %% 3)]
+SELECT {offset} + g, {offset} + g, (g * 997) % 50000,
+       (ARRAY['new','paid','shipped'])[1 + (g % 3)]
 FROM generate_series(1, {rows}) g
 ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO order_items (id, order_id, sku, quantity, price_cents)
-SELECT {offset} + g, {offset} + g, 'SKU-' || (g %% 250), 1 + (g %% 4),
-       (g * 331) %% 20000
+SELECT {offset} + g, {offset} + g, 'SKU-' || (g % 250), 1 + (g % 4),
+       (g * 331) % 20000
 FROM generate_series(1, {rows}) g
 ON CONFLICT (id) DO NOTHING;
 """
