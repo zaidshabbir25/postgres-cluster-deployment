@@ -194,7 +194,11 @@ class Suite:
         if failed is not None:
             result.status = PASSED if failed == 0 else FAILED
         else:
-            result.status = PASSED if ok else FAILED
+            # No tally at all means no test is known to have run. Exiting 0
+            # is not evidence: a harness that gave up early can do that too.
+            result.status = FAILED
+            result.detail = ("no test results reported: "
+                             + _last_meaningful_line(output))
         if result.status == FAILED:
             result.detail = result.detail or _last_meaningful_line(output)
             result.artefacts = self.artefacts(executor, node)
@@ -600,7 +604,8 @@ class PgRegressSuite(Suite):
 
 def _load_suites():
     from aspects.health_check import (ace, ace_integration, failover, lolor,
-                                      lolor_upstream, snowflake, spock,
+                                      lolor_upstream, snowflake,
+                                      snowflake_upstream, spock,
                                       spock_upstream)
 
     return {
@@ -610,6 +615,8 @@ def _load_suites():
         lolor.LolorSuite.name: lolor.LolorSuite,
         lolor_upstream.LolorUpstreamSuite.name: lolor_upstream.LolorUpstreamSuite,
         snowflake.SnowflakeSuite.name: snowflake.SnowflakeSuite,
+        snowflake_upstream.SnowflakeUpstreamSuite.name:
+            snowflake_upstream.SnowflakeUpstreamSuite,
         ace.AceSuite.name: ace.AceSuite,
         ace_integration.AceIntegrationSuite.name:
             ace_integration.AceIntegrationSuite,
@@ -649,6 +656,7 @@ ALIASES = {"pgedge-lolor": "lolor", "pgedge-snowflake": "snowflake",
 GROUPS = {
     "spock": ("spock", "spock-upstream"),
     "lolor": ("lolor", "lolor-upstream"),
+    "snowflake": ("snowflake", "snowflake-upstream"),
 }
 
 #: Never part of 'all'. ace-integration starts containers of its own, takes

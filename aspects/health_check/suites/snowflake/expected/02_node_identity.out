@@ -1,0 +1,4 @@
+every_peer_was_asked|true
+every_node_has_a_valid_id|true
+node_ids_are_distinct|true
+every_peer_mints_as_itself|true

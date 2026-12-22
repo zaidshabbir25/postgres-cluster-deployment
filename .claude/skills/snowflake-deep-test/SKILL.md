@@ -50,8 +50,9 @@ copy of its leader and carries the leader's id, which is right because it
 serves the same Spock node once promoted. `snowflake.nextval(regclass)`
 takes a normal sequence and returns a Snowflake id instead of the
 sequence's own value; `spock sequence-convert` rewrites a table's defaults
-to do that. The upstream harness (`--health_check snowflake`) drives two
-nodes through its own cases; this skill starts where it stops.
+to do that. `--health_check snowflake` checks identity and a thousand
+concurrent inserts per node, plus upstream's cases in a scratch instance;
+this skill starts where it stops.
 
 ## 1. The tools
 
@@ -63,8 +64,8 @@ Activate the virtualenv first (`source venv/bin/activate`).
   Snowflake is available per node), `spock sequence-convert` (`--help`
   for its arguments), `spock sub-show-status | lag | sub-wait-for-sync`,
   `./pg_cluster_ctl.sh diff table <schema.table>`.
-- `./pg_deploy_cluster.sh --health_check snowflake` for the upstream
-  harness, once at the start and once at the end.
+- `./pg_deploy_cluster.sh --health_check snowflake` for the
+  basics, once at the start and once at the end.
 - SQL: `SHOW snowflake.node`; `SELECT snowflake.nextval()` and
   `snowflake.nextval('seq'::regclass)`; `snowflake.currval(...)`;
   `snowflake.format(id)` (and any `snowflake.id_*` helpers `\df snowflake.*`

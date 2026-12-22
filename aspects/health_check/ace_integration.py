@@ -62,7 +62,8 @@ class AceIntegrationSuite(Suite):
         ok, output = executor.try_run(
             f"cd {shlex.quote(self.source_dir())} && "
             f"PATH=/usr/local/go/bin:$PATH go test -count=1 -v -timeout 45m "
-            f"./tests/integration/... 2>&1 | tee {shlex.quote(log)}",
+            f"./tests/integration/... > {shlex.quote(log)} 2>&1; "
+            f"rc=$?; cat {shlex.quote(log)}; exit $rc",
             node=node.name, timeout=3600,
         )
         return ok, output

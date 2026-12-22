@@ -806,8 +806,8 @@ def test_health_check_says_which_suites_read_the_cluster(script, inventory):
     code, output = run(script, inventory, "--health_check", "all",
                        facts=SOURCE_50)
 
-    assert "ace starts its own containers" in output
-    assert "spock and lolor point pg_regress at a live node" in output
+    assert "suites test the installed library in an instance of their own" in output
+    assert "spock, lolor and snowflake run their cases on a live node" in output
 
 
 def test_health_check_needs_a_deployed_cluster(script, inventory):

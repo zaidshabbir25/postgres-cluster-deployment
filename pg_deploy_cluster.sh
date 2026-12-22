@@ -153,8 +153,8 @@ Cleanup
                             ace, upstream, or all. A component name runs both
                             the cases written for the running cluster and the
                             component's own suite, cloned fresh at the cluster's
-                            ref (spock-upstream, lolor-upstream; either can be
-                            named alone). Each works in its own directory under
+                            ref (spock-upstream, lolor-upstream,
+                            snowflake-upstream; either can be named alone). Each works in its own directory under
                             /opt/pgedge/regression and is reported separately.
                             ace-integration (ACE's Go suite, in containers of
                             its own) runs only when named; it never reads the
@@ -954,10 +954,9 @@ if [[ -n "$HEALTH_CHECK" ]]; then
   say "from, into its own directory under /opt/pgedge/regression, and reported"
   say "separately. A suite that cannot run here is skipped with the reason."
   say ""
-  say "spock and lolor point pg_regress at a live node, so they test this"
-  say "cluster. snowflake's harness does too, through a small symlink shim."
-  say "ace starts its own containers: it tests the ACE binary, not this"
-  say "cluster — use 'ace table-diff' for that.${RESET}"
+  say "spock, lolor and snowflake run their cases on a live node, and ace runs"
+  say "its binary against the nodes: they test this cluster. The -upstream"
+  say "suites test the installed library in an instance of their own.${RESET}"
   say ""
   if [[ ",$HEALTH_CHECK," == *,failover,* ]]; then
     say "${BOLD}failover stops the leader of a scope that has a standby${RESET}${DIM}, waits"

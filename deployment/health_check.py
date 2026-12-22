@@ -46,11 +46,11 @@ def _executor_for(plan, host_name, cache, run_logger):
 def ref_for(plan, component):
     """The branch or tag whose tests match what this cluster is running.
 
-    Spock's, lolor's and the failover scenarios ship with this tool rather
+    Spock's, lolor's, snowflake's and the failover scenarios ship with this tool rather
     than being fetched, so there is no ref to choose; ACE's check is the binary already on the
     host. The version each reports is the component's own.
     """
-    if component in ("spock", "lolor", "failover"):
+    if component in ("spock", "lolor", "snowflake", "failover"):
         return "in-tree"
     if component == "ace":
         return "installed"
@@ -60,7 +60,7 @@ def ref_for(plan, component):
         return ((plan.source_build or {}).get("spock_branch")
                 or source_build.default_spock_branch(plan.spock_major))
 
-    # lolor-upstream, snowflake, ace-integration: the component's own ref.
+    # lolor-upstream, snowflake-upstream, ace-integration: the component's own ref.
     component = component.replace("-upstream", "").replace("-integration", "")
     for item in pg_extensions.selections_of(plan):
         if item["name"] == component and item.get("ref"):

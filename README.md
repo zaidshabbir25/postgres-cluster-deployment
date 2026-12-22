@@ -1234,7 +1234,7 @@ COMPONENT  REF        RESULT   DETAIL
 ---------  ---------  -------  ---------------------------------
 spock      in-tree    PASSED   8/8 passed
 lolor      in-tree    PASSED   4/4 passed
-snowflake  main       SKIPPED  needs the snowflake extension in postgres on n1
+snowflake  in-tree    SKIPPED  needs the snowflake extension in postgres on n1
 ace        installed  FAILED   2/3 passed, 1 failed
 ```
 
@@ -1302,20 +1302,22 @@ This differs per component and changes how a result should be read.
 | spock-upstream | upstream `tests/regress` (40+ cases), cloned fresh at the cluster's branch each run, `make regresscheck` | a scratch instance on the host, **with the Spock library the nodes run** |
 | lolor | 4 cases in `aspects/health_check/suites/lolor/`, the same way as spock | **the deployed mesh** |
 | lolor-upstream | upstream `sql/` + `expected/`, cloned fresh at lolor's ref each run, `make installcheck` | a scratch instance on the host, **with the lolor library the nodes run** |
-| snowflake | upstream `test/runner.py`, cloned fresh at snowflake's ref each run, driven by `EDGE_*` | **two deployed nodes**, through a shim |
+| snowflake | 4 cases in `aspects/health_check/suites/snowflake/`, the same way as spock | **the deployed mesh** |
+| snowflake-upstream | upstream `sql/` + `expected/`, cloned fresh at snowflake's ref each run, `make installcheck` with `--temp-instance` | a scratch instance on the host, **with the snowflake library the nodes run** |
 | ace | the installed `ace` binary: `spock-diff`, `schema-diff public`, `repset-diff default` | **the deployed nodes** |
 | ace-integration | upstream `tests/integration/*.go` via `go test` | **its own containers** — by name only, never in `all` |
 | failover | 4 scenarios in `aspects/health_check/failover.py`: the standby's slot copies, an unplanned failover, a switchover back, cleanup | **the deployed scope and its peers** — by name only, never in `all`, because it stops a leader |
 
 A component's name means everything that checks it: `--health_check spock`
-runs `spock` *and* `spock-upstream`, `lolor` runs both of its halves. Either
+runs `spock` *and* `spock-upstream`; `lolor` and `snowflake` run both of their
+halves. Either
 half can be asked for alone by its full name; `upstream` means every
 `-upstream` suite; `all` is everything except `ace-integration` and
 `failover`.
 
 ### The upstream suites: fetched fresh, every run
 
-`spock-upstream`, `lolor-upstream` and `snowflake` are cloned at the start of
+`spock-upstream`, `lolor-upstream` and `snowflake-upstream` are cloned at the start of
 every run, so the cases are whatever upstream has *today* for the line this
 cluster was built from — never a copy that drifts. The ref follows the
 cluster, not the newest commit anywhere: a spock50 cluster gets `v5_STABLE`,
@@ -1324,12 +1326,13 @@ snowflake get the tag of a source build or their default branch. A newer
 suite would test behaviour the installed extension does not have, and the
 failures it produced would be about version skew rather than the cluster.
 
-Read a `spock-upstream` or `lolor-upstream` verdict for what it is. Both
-suites start a scratch instance — spock's `regresscheck` target does it by
-hand, lolor's Makefile forces `--temp-instance` even for `installcheck` —
+Read an `-upstream` verdict for what it is. These suites start a scratch
+instance — spock's `regresscheck` target does it by hand, lolor's Makefile
+forces `--temp-instance` even for `installcheck`, and for snowflake this tool
+passes it —
 with the **installed** library preloaded. So they prove the build your nodes
 run passes its own tests, on this host, in isolation. They do not touch the
-mesh; the in-tree `spock` and `lolor` cases are for that. The report prints
+mesh; the in-tree `spock`, `lolor` and `snowflake` cases are for that. The report prints
 the distinction under the table rather than leaving it to be inferred:
 
 ```
@@ -1344,7 +1347,7 @@ upstream's `check` is `check: install regresscheck`, and on a cluster host
 the `install` half would put the checkout's `spock.so` over the one every
 node is running.
 
-### spock and lolor: cases written for a cluster that is already running
+### spock, lolor and snowflake: cases written for a cluster that is already running
 
 Neither upstream suite can be pointed *at* a deployed cluster, for reasons
 worth recording. Spock's `tests/regress` builds the thing it tests: `init.sql`
@@ -1364,8 +1367,8 @@ So the cases here are this tool's own, and they ask the opposite question:
 given a cluster that is already cross-wired and already serving, does it work?
 **Nothing is created, initialised or torn down** — no instance, no node, no
 subscription, no role, no database, no change to `pg_hba`. The only objects
-that appear are a schema of the suite's own (`spock_regress`, `lolor_regress`)
-and what it needs inside, dropped again by the last case.
+that appear are a schema of the suite's own (`spock_regress`, `lolor_regress`,
+`snowflake_regress`) and what it needs inside, dropped again by the last case.
 
 | spock case | asks |
 |---|---|
@@ -1384,6 +1387,18 @@ and what it needs inside, dropped again by the last case.
 | `02_node_identity` | every node's `lolor.node` is distinct and valid; lolor's tables are in a replication set on every node |
 | `03_replication` | a large object created here carries this node's id, lands in lolor's tables not the catalog, and reaches, updates on, and unlinks from every peer — read through each peer's own `lo_get` |
 | `04_cleanup` | any object the suite left is unlinked everywhere and the schema is gone |
+
+| snowflake case | asks |
+|---|---|
+| `01_extension` | snowflake created, `snowflake.node` in 1..1023, an id minted here carries this node's id and the time |
+| `02_node_identity` | every node's `snowflake.node` is distinct and valid, and every peer mints as itself |
+| `03_concurrent_ids` | a thousand rows inserted on every node at once all reach every node, with no id shared |
+| `04_cleanup` | the schema is gone again, everywhere |
+
+Snowflake's own two-node harness (`test/runner.py`) is not used: it quits when
+the cluster's ports are in use, needs the pgEdge CLI, and its cases exit 0 even
+when they fail. A suite that reports no results at all is `FAILED`, whatever it
+exited with.
 
 Three decisions make that work against a live cluster, and they are
 implemented once, in `InTreeSuite`:
@@ -1520,7 +1535,7 @@ Nothing failing is not the same as something passing.
 ---
 spock      v5.0.5     PASSED   23/23 passed
 lolor      v1.2.3     FAILED   1/1 passed, 1 failed
-snowflake  main       SKIPPED  needs the snowflake extension in postgres on n1
+snowflake  in-tree    SKIPPED  needs the snowflake extension in postgres on n1
 ace        main       SKIPPED  needs a running Docker daemon (docker info failed)
 ```
 
@@ -1532,7 +1547,7 @@ This differs per component and changes how a result should be read.
 |---|---|---|
 | spock | `tests/regress/sql` driven with psql | **the deployed cluster**, in scratch databases |
 | lolor | `sql/` + `expected/` via the same | **the deployed cluster** |
-| snowflake | `test/runner.py`, driven by `EDGE_*` | **the deployed cluster**, through a shim |
+| snowflake | cases in `aspects/health_check/suites/snowflake/`, via psql + dblink | **the deployed cluster** |
 | ace | `tests/integration/*.go` via `go test` | **its own containers** |
 
 ### spock: written for a cluster that is already running

@@ -72,13 +72,16 @@ module scope. Preserve that if you extend it.
 component. Each subclasses `health_check.runner.Suite` and answers three
 questions in order — can this run here, put what it needs on the host, run it
 how — and each works in its own directory under `/opt/pgedge/regression`.
-spock and lolor are `InTreeSuite`s: their cases live in `suites/<name>/sql`
+spock, lolor and snowflake are `InTreeSuite`s: their cases live in `suites/<name>/sql`
 beside fixed `expected/` files, run through psql and dblink against the live
-mesh, and create nothing but a schema of their own. `spock-upstream` and
-`lolor-upstream` are `PgRegressSuite`s: upstream's own cases, cloned fresh at
+mesh, and create nothing but a schema of their own. `spock-upstream`,
+`lolor-upstream` and `snowflake-upstream` are `PgRegressSuite`s: upstream's own cases, cloned fresh at
 the cluster's ref on every run and executed as the database user in a scratch
 instance with the installed library — only ever `regresscheck` for spock,
-since upstream's `check` would `make install` over the running `spock.so`. A
+since upstream's `check` would `make install` over the running `spock.so`, and
+for snowflake with `--temp-instance` added, since its bare `installcheck` would
+run on a cluster node. A suite that reports no results at all is FAILED,
+whatever it exited with. A
 component name expands to both halves (`GROUPS`). The distinction that matters
 is `targets_cluster` plus `scope`: spock, lolor, snowflake and ace (the
 installed binary's spock/schema/repset-diff) exercise the deployed cluster;
