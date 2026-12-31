@@ -86,3 +86,27 @@ def test_the_sample_data_is_sql_postgres_accepts():
 
     data = next(c for c in executor.commands if "INSERT INTO customers" in c)
     assert "%%" not in data and "g % 3" in data
+
+
+def test_pgbench_history_sequence_is_offset_per_node():
+    """pgbench_history's key was a plain bigserial, so every node's sequence
+    started at 1 and two nodes writing at once collided on the key. install
+    now gives each node a disjoint band (node_offset), guarded by to_regclass
+    so a node that has not yet received the sequence is a no-op."""
+    _, report, executor = install("pgbench")
+
+    everything = "\n".join(executor.commands)
+    assert "pgbench_history_hid_seq" in everything
+    assert "to_regclass" in everything
+    # n1 is index 0 -> band starts at 1; n2 is index 1 -> 1_000_000_000 + 1.
+    assert ", 1, false)" in everything
+    plan = plan_with()
+    assert str(app_management.node_offset(plan, plan.spock_nodes[1]) + 1) \
+        in everything
+    assert "1000000001" in everything
+
+
+def test_sample_install_offsets_no_pgbench_sequence():
+    _, _, executor = install("sample")
+
+    assert "pgbench_history_hid_seq" not in "\n".join(executor.commands)

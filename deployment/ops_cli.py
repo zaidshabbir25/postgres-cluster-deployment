@@ -432,7 +432,9 @@ def cmd_spock(args):
                 print("\nFix with a primary key, or "
                       "ALTER TABLE <t> REPLICA IDENTITY FULL;")
             else:
-                print("Every table has a primary key or REPLICA IDENTITY FULL.")
+                print(f"Every table in schema {args.schema!r} has a primary key "
+                      f"or REPLICA IDENTITY FULL. (Other schemas are not "
+                      f"checked; pass --schema to widen.)")
             return EXIT_FAIL if rows else EXIT_OK
 
         # --- mutations --------------------------------------------
@@ -1068,8 +1070,11 @@ def cmd_diff(args):
             if args.json:
                 print(json.dumps(payload, indent=2, default=str))
                 return EXIT_OK if ok else EXIT_FAIL
+            scope_note = ("" if ok is False
+                          else f" (schema {payload.get('schema', 'public')!r}"
+                               f"; other schemas not checked)")
             print(f"\nCluster {payload['cluster']}: "
-                  f"{'CONSISTENT' if ok else 'DIFFERENCES FOUND'}")
+                  f"{'CONSISTENT' if ok else 'DIFFERENCES FOUND'}{scope_note}")
             for name, check in payload["checks"].items():
                 if name == "tables":
                     for table, result in check.items():

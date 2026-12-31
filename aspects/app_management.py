@@ -146,6 +146,7 @@ def install(executor_for, plan, app="pgbench", scale=1, rows=1000,
         return False, {"app": app, "results": results, "problems": problems}
 
     warnings = []
+
     if add_to_repset:
         if run_logger:
             run_logger.info("    adding tables to the default replication set")
@@ -182,6 +183,32 @@ def install(executor_for, plan, app="pgbench", scale=1, rows=1000,
             )
             if run_logger:
                 run_logger.warn(warnings[-1])
+
+    if app == "pgbench":
+        # pgbench_history's primary key is a plain bigserial, so every node's
+        # sequence starts at 1 and two nodes writing at once collide on the key
+        # — one run aborts and the table diverges. Give each node a disjoint
+        # band, the same device node_offset() gives the sample workload.
+        # Guarded by to_regclass so a node that has not yet received the
+        # sequence is a no-op rather than an error.
+        if run_logger:
+            run_logger.info("    offsetting pgbench_history's key sequence per node")
+        for node in nodes:
+            start = node_offset(plan, node) + 1
+            code, output = pg.psql(
+                executor_for(node), node.bin_dir, node.pg_port, plan.db_user,
+                "SELECT CASE WHEN to_regclass('public.pgbench_history_hid_seq') "
+                "IS NOT NULL THEN setval('public.pgbench_history_hid_seq', "
+                f"{start}, false) END;",
+                dbname=plan.db_name, node=node.name, check=False,
+            )
+            results.append({"node": node.name, "step": "history-seq-offset",
+                            "ok": code == 0, "detail": output.strip()[:200]})
+            if code != 0:
+                problems.append(
+                    f"{node.name}: offsetting pgbench_history's sequence failed "
+                    f"— {output.strip()[:200]}"
+                )
 
     return (not problems), {"app": app, "seeded_on": first.name,
                             "results": results, "problems": problems,

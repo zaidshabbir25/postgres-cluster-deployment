@@ -163,6 +163,45 @@ def spock_version(executor, plan, node):
     )
 
 
+def _tag_for_spock_version(executor, version, node=None):
+    """The git tag that matches an installed Spock x.y.z, or ''.
+
+    A package reports a bare version (5.1.0) even for a pre-release build, whose
+    tag is v5.1.0-beta.1. So every tag whose major.minor.patch equals the
+    installed version is a candidate, and the newest wins — version_tuple sorts
+    a final release above its pre-releases and beta.2 above beta.1 — so a 5.1.0
+    package resolves to v5.1.0 when it exists and the latest v5.1.0-* otherwise.
+    Read through repo_for('spock'), so a private mirror (spock-priv) is matched
+    with the host's own git credentials rather than an anonymous fetch.
+    """
+    if not version:
+        return ""
+    from aspects import component_updates as cu, repositories
+
+    repo = repositories.repo_for("spock")
+    ok, output = executor.try_run(
+        f"git ls-remote --tags --refs {shlex.quote(repo)} 2>/dev/null",
+        node=node, timeout=120,
+    )
+    if not ok:
+        return ""
+    want = cu.version_tuple(version)[:3]
+    best_tag, best_key = "", None
+    for raw in output.splitlines():
+        match = re.search(r"refs/tags/(\S+)", raw)
+        if not match:
+            continue
+        tag = match.group(1)
+        if not cu._version_from(tag):
+            continue
+        key = cu.version_tuple(tag)
+        if key[:3] != want:
+            continue
+        if best_key is None or key > best_key:
+            best_tag, best_key = tag, key
+    return best_tag
+
+
 def _safe_name(text):
     """A branch name usable as a filename."""
     return re.sub(r"[^A-Za-z0-9._-]", "-", str(text)).strip("-") or "branch"
@@ -218,11 +257,49 @@ def _stage_repo_script(executor, plan, node, branch, repo_path, raw_url,
         _adopt(executor, plan, node, remote)
         return remote, url
 
+    # The anonymous raw fetch above 403s for a private mirror (spock-priv), so
+    # fall back to a shallow clone of the ref through the host's own git
+    # credentials — the same way the tag was resolved. This is how a package
+    # host with no source checkout gets the exact release's script.
+    cloned = _fetch_ref_file_via_git(executor, node, branch, repo_path, remote)
+    if cloned:
+        _adopt(executor, plan, node, remote)
+        return remote, f"a git checkout of {branch}"
+
     if run_logger:
         run_logger.warn(
             f"{node.name}: could not read {repo_path} from branch {branch}"
         )
     return None, None
+
+
+def _fetch_ref_file_via_git(executor, node, ref, repo_path, remote):
+    """Copy one file at `ref` from the Spock repo onto the host via git.
+
+    A shallow single-ref clone through repo_for('spock') (so it follows a
+    private-mirror override and authenticates with the host's git setup), then
+    the one file is copied out and the clone removed. Returns True on success.
+    """
+    from aspects import repositories
+
+    repo = repositories.repo_for("spock")
+    tmp = f"{REMOTE_ZODAN_DIR}/_src-{_safe_name(ref)}"
+    executor.try_run(f"rm -rf {shlex.quote(tmp)}", node=node.name)
+    cloned, _ = executor.try_run(
+        f"git clone --depth 1 --branch {shlex.quote(str(ref))} "
+        f"{shlex.quote(repo)} {shlex.quote(tmp)}",
+        node=node.name, timeout=300,
+    )
+    copied = False
+    if cloned:
+        copied, _ = executor.try_run(
+            f"test -f {shlex.quote(tmp)}/{repo_path} && "
+            f"cp {shlex.quote(tmp)}/{repo_path} {shlex.quote(remote)} && "
+            f"test -s {shlex.quote(remote)}",
+            node=node.name,
+        )
+    executor.try_run(f"rm -rf {shlex.quote(tmp)}", node=node.name)
+    return bool(copied)
 
 
 def _adopt(executor, plan, node, remote):
@@ -358,6 +435,25 @@ def load_zodan(executor, plan, node, run_logger=None, branch=None):
 
     spock_major = getattr(node, "spock_major", "") or plan.spock_major
     branch = branch or source_build.default_spock_branch(spock_major)
+
+    # A package install has no source checkout, and the major default branch
+    # (v5_STABLE / main) is not the release the RPM put down — v5_STABLE still
+    # carries the 5.0.x zodan, which refuses a 5.1.0 joiner. Resolve the tag
+    # that matches the Spock actually installed and take zodan from that release
+    # (a 5.1.0 package -> v5.1.0-beta.1). Source builds keep their exact built
+    # ref, whose on-host checkout stage_zodan copies byte-for-byte.
+    if getattr(plan, "deploy_mode", None) != "source":
+        version = spock_version(executor, plan, node)
+        tag = _tag_for_spock_version(executor, version, node=node.name)
+        if tag and tag != branch:
+            if run_logger:
+                run_logger.node(
+                    node.name,
+                    f"zodan ref {tag} matched the installed Spock {version} "
+                    f"(was going to use {branch})"
+                )
+            branch = tag
+
     remote, origin = stage_zodan(executor, plan, node, branch,
                                  run_logger=run_logger)
 
@@ -385,6 +481,20 @@ def load_zodremove(executor, plan, node, run_logger=None, branch=None):
 
     spock_major = getattr(node, "spock_major", "") or plan.spock_major
     branch = branch or source_build.default_spock_branch(spock_major)
+
+    # As in load_zodan: a package node's removal script must come from the
+    # release the RPM installed, not the stale major branch.
+    if getattr(plan, "deploy_mode", None) != "source":
+        version = spock_version(executor, plan, node)
+        tag = _tag_for_spock_version(executor, version, node=node.name)
+        if tag and tag != branch:
+            if run_logger:
+                run_logger.node(
+                    node.name,
+                    f"zodremove ref {tag} matched the installed Spock {version}"
+                )
+            branch = tag
+
     remote, origin = stage_zodremove(executor, plan, node, branch,
                                      run_logger=run_logger)
 
@@ -726,6 +836,33 @@ def subscription_status(executor, plan, node):
                 {"name": parts[0], "status": parts[1], "provider": parts[2]}
             )
     return subscriptions
+
+
+def tables_resyncing(executor, plan, node):
+    """Tables this node is still synchronising, if any.
+
+    spock.local_sync_status holds a row per table being brought up; the steady
+    state is 'r' (ready). A table stuck in any other state — seen on repeated
+    snapshots — is a sync that is not converging (for example the
+    repset_add_all_tables sync loop over an extension table). Returns one dict
+    per such table; an empty list means every table sync has finished.
+    """
+    code, output = pg_server_management.psql(
+        executor, node.bin_dir, node.pg_port, plan.db_user,
+        "SELECT sync_nspname || '|' || sync_relname || '|' || sync_status "
+        "FROM spock.local_sync_status "
+        "WHERE sync_relname <> '' AND sync_status <> 'r';",
+        dbname=plan.db_name, node=node.name, tuples_only=True, check=False,
+    )
+    if code != 0:
+        return []
+    rows = []
+    for line in output.strip().splitlines():
+        parts = line.strip().split("|")
+        if len(parts) >= 3 and parts[1]:
+            rows.append({"schema": parts[0], "table": parts[1],
+                         "status": parts[2]})
+    return rows
 
 
 def replication_slots(executor, plan, node):

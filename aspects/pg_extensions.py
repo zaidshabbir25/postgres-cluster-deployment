@@ -1083,12 +1083,21 @@ def create_on_node(executor, plan, node, selections=None, run_logger=None,
             )
 
         if not is_created(executor, plan, node, spec):
-            # Any session GUC the extension needs set before it is created,
-            # in the same -c so it is the same session: lolor refuses CREATE
-            # EXTENSION while other sessions are connected unless
+            # Every node creates its own extension, so this CREATE EXTENSION
+            # must stay local: shipped to a peer as replicated DDL it runs in
+            # an apply background worker, where lolor refuses with "cannot
+            # create the lolor extension from a background worker" and leaves a
+            # benign but confusing row in spock.exception_log. The extension's
+            # own tables are put in a replication set explicitly afterwards
+            # (replicate_tables), so suppressing DDL replication here costs
+            # nothing. (include_ddl_repset is left as-is.)
+            #
+            # Then any session GUC the extension needs set before it is
+            # created, in the same -c so it is the same session: lolor refuses
+            # CREATE EXTENSION while other sessions are connected unless
             # lolor.allow_other_sessions is on, and on a Patroni cluster the
             # leader always has Patroni's own connections open.
-            prelude = "".join(
+            prelude = "SET spock.enable_ddl_replication = off; " + "".join(
                 f"SET {guc} = {value}; "
                 for guc, value in spec.create_session_gucs
             )

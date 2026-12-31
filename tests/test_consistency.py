@@ -177,6 +177,21 @@ def test_a_merge_writes_only_the_rows_the_diff_named_and_keeps_the_targets_extra
     assert "2 row(s) merged" in report["results"][0]["output"]
 
 
+def test_a_merge_result_carries_output_not_a_subscription_key():
+    # The CLI printer for `diff repair` read entry['subscription'] on every
+    # result, which the merge path (--no-truncate) does not set — a KeyError
+    # that crashed after the repair had already run. The merge records what it
+    # did in 'output' instead; the truncate path is the one with a subscription.
+    plan, executor_for, executor = merge_cluster()
+
+    _, report = consistency.table_repair(executor_for, plan, "public.rows", "n1",
+                                         truncate=False)
+
+    for entry in report["results"]:
+        assert "subscription" not in entry
+        assert "output" in entry
+
+
 def test_a_target_that_already_agrees_is_left_alone():
     plan = two_nodes()
     executor_for, executor = per_node({
