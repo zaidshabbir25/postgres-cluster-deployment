@@ -310,32 +310,66 @@ class ClusterDeployer:
         against whichever PostgreSQL this host ended up with. Nothing is
         created in a database yet — the servers are not running at this point.
         """
-        selections = self.plan.pg_extensions
-        details = {}
-        for host in self.plan.hosts:
-            executor = self.executor_for_host(host.name)
-            installed = pg_extensions.install_packages(
-                executor, host.family, selections, self.plan.pg_major,
-                node=host.name, run_logger=self.log,
-            )
-            built = pg_extensions.build_on_host(
-                executor, self.plan, host, selections, run_logger=self.log
-            )
-            tools = pg_extensions.tool_versions(
-                executor, selections=selections, node=host.name
-            )
-            for name, version in tools.items():
-                self.log.info(f"    {host.name}: {name} {version or 'installed'}")
-            details[host.name] = {"packages": installed, "built": built,
-                                  "tools": tools}
+        selections = list(self.plan.pg_extensions)
+        details = {host.name: {"packages": [], "built": {}, "tools": {}}
+                   for host in self.plan.hosts}
+        kept, failed = [], {}
 
+        # Each optional component is isolated: if its build or package install
+        # fails on any host, it is skipped and dropped from the plan, and the
+        # deployment carries on to cross-wiring. An add-on the operator asked
+        # for is not worth failing a whole cluster over — and leaving it in the
+        # plan would then break the later CREATE EXTENSION step too.
+        for item in selections:
+            spec = pg_extensions.CATALOG[item["name"]]
+            try:
+                for host in self.plan.hosts:
+                    executor = self.executor_for_host(host.name)
+                    installed = pg_extensions.install_packages(
+                        executor, host.family, [item], self.plan.pg_major,
+                        node=host.name, run_logger=self.log,
+                    )
+                    built = pg_extensions.build_on_host(
+                        executor, self.plan, host, [item], run_logger=self.log
+                    )
+                    tools = pg_extensions.tool_versions(
+                        executor, selections=[item], node=host.name
+                    )
+                    for name, version in tools.items():
+                        self.log.info(
+                            f"    {host.name}: {name} {version or 'installed'}")
+                    details[host.name]["packages"] += installed
+                    details[host.name]["built"].update(built)
+                    details[host.name]["tools"].update(tools)
+                kept.append(item)
+            except Exception as exc:        # noqa: BLE001 — isolate the add-on
+                failed[spec.name] = str(exc).strip()
+                self.log.warn(
+                    f"    {spec.name}: install/build failed — skipping this "
+                    f"optional component and continuing the deployment.\n"
+                    f"      {str(exc).strip()[:600]}"
+                )
+                self.warnings.append(
+                    f"{spec.name} was skipped: its install/build failed. The "
+                    f"cluster was deployed without it; add it later with "
+                    f"--add-component once the cause is fixed."
+                )
+
+        # Downstream steps (create, replicate, saved state) read the plan, so
+        # dropping the failures here is what makes them skip cleanly.
+        self.plan.pg_extensions = kept
         self.results["pg_extensions"] = details
+        self.results["pg_extensions_skipped"] = failed
         self._record_package_inventory()
-        return ", ".join(
+
+        summary = ", ".join(
             f"{item['name']} ({item['mode']}"
             + (f"@{item['ref']}" if item.get("ref") else "") + ")"
-            for item in selections
-        )
+            for item in kept
+        ) or "none"
+        if failed:
+            summary += " — skipped (install failed): " + ", ".join(sorted(failed))
+        return summary
 
     def step_create_pg_extensions(self):
         """CREATE EXTENSION on every node, then set each node's identity GUC.

@@ -72,13 +72,16 @@ module scope. Preserve that if you extend it.
 component. Each subclasses `health_check.runner.Suite` and answers three
 questions in order — can this run here, put what it needs on the host, run it
 how — and each works in its own directory under `/opt/pgedge/regression`.
-spock and lolor are `InTreeSuite`s: their cases live in `suites/<name>/sql`
+spock, lolor and snowflake are `InTreeSuite`s: their cases live in `suites/<name>/sql`
 beside fixed `expected/` files, run through psql and dblink against the live
-mesh, and create nothing but a schema of their own. `spock-upstream` and
-`lolor-upstream` are `PgRegressSuite`s: upstream's own cases, cloned fresh at
+mesh, and create nothing but a schema of their own. `spock-upstream`,
+`lolor-upstream` and `snowflake-upstream` are `PgRegressSuite`s: upstream's own cases, cloned fresh at
 the cluster's ref on every run and executed as the database user in a scratch
 instance with the installed library — only ever `regresscheck` for spock,
-since upstream's `check` would `make install` over the running `spock.so`. A
+since upstream's `check` would `make install` over the running `spock.so`, and
+for snowflake with `--temp-instance` added, since its bare `installcheck` would
+run on a cluster node. A suite that reports no results at all is FAILED,
+whatever it exited with. A
 component name expands to both halves (`GROUPS`). The distinction that matters
 is `targets_cluster` plus `scope`: spock, lolor, snowflake and ace (the
 installed binary's spock/schema/repset-diff) exercise the deployed cluster;
@@ -113,11 +116,27 @@ a step silently turns its rows into "not reached".
 ## Invariants worth knowing before changing things
 
 **zodan ordering.** `spock.add_node` (from the Spock repo's `samples/Z0DAN/`)
-verifies the *joining* node's database is clean — it refuses one carrying the
-lolor schema, or any user table at all. So optional extensions are installed on
-the hosts **before** cross-wiring and created in databases **after** it, in both
-`deploy_cluster.py` and `add_node.py`. Tests pin this ordering because getting
-it wrong makes the cluster impossible to wire together.
+runs **on the joining node**, so it is the *joiner's* copy of zodan's
+`verify_node_prerequisites` that enforces the rule, and the check **reversed
+between Spock minors** — so the right order depends on the **joining node's**
+*live* version, not the source's and not the spock_major label. This matters in
+a **mixed-version add**: a 5.1.0 joiner onto a 5.0.15 source must still get
+lolor before the join (the joiner's zodan demands it), even though the source
+alone would say "after". Spock **5.0.x** refuses a joiner that already carries
+lolor (or any user table): there optional extensions are installed on the hosts
+**before** cross-wiring and created in databases **after** it, like a fresh
+deploy. Spock **5.1.0+** (and spock60/main) reversed it — its structure sync can
+no longer create lolor, so it *requires* `CREATE EXTENSION lolor` on the joiner
+**before** the join ("This version of lolor cannot be created by the structure
+synchronization. Please run CREATE EXTENSION lolor on the new node first").
+`pg_extensions.required_before_join(source_executor, plan, source,
+joiner_executor, joiner)` encodes this: it reads the **joiner's** live Spock
+version for the *direction* (`("lolor",)` for >= 5.1, `_LOLOR_BEFORE_JOIN_FROM`,
+else nothing; spock_major label only as fallback when unreadable) and the
+**source's** lolor state for *relevance* (is the source replicating lolor's
+tables). `add_node.py` creates that set before the cross-wire; everything else
+is created after. Tests pin both directions and both mixed-version orders
+because getting it wrong makes the cluster impossible to wire together.
 
 **zodan script provenance.** The zodan/zodremove SQL must come from the branch
 or tag the node's Spock was actually built from, not from the cluster's major —
@@ -128,10 +147,22 @@ then GitHub, then the bundled copy in `configuration/spock/`.
 **Extension node identity.** `lolor.node` / `snowflake.node` must differ per
 node and nothing detects a clash until generated ids collide. The value comes
 from the number in the node's *name*, not its position — remove `n2` and `n3`
-would slide into a number another node already uses. And the GUC does not exist
-until the library is loaded, so it is set by `LOAD` + `ALTER SYSTEM` in one psql
-session (`pg_server_management.psql_session`); `CREATE EXTENSION` alone does not
-load it.
+would slide into a number another node already uses. Under Patroni the GUC is
+written to the scope's DCS configuration (`set_node_identity`), never with
+`ALTER SYSTEM`: `postgresql.auto.conf` is not replicated, so a standby built
+earlier would have no id once promoted. It then waits for the server to report
+the value, because Patroni applies it on its next HA loop. Without Patroni the
+GUC does not exist until the library is loaded, so it is set by `LOAD` +
+`ALTER SYSTEM` in one psql session (`pg_server_management.psql_session`);
+`CREATE EXTENSION` alone does not load it.
+
+**Data root ownership.** `/var/lib/pgedge` is also a directory the `pgedge-ace`
+package ships, as `pgedge:pgedge`, so installing or upgrading it locks Patroni
+out: nothing fails until the next restart or failover, when PostgreSQL will not
+start. `aspects/data_root.claim` takes the directory back and leaves a
+`tmpfiles.d` rule that does the same after a manual `dnf upgrade`. Call it after
+any package operation, and never `chown -R` the data root: ACE's own directory
+is inside it.
 
 **Patroni's live config.** `bootstrap.dcs` is read once, when a scope is
 created. Anything afterwards — permanent slots, synchronous settings — goes
@@ -150,6 +181,29 @@ reports.
 `platform_detect.py` and `pg_extensions.ExtensionSpec.package` own this. RHEL
 appends the major (`pgedge-lolor_17`), Debian puts the server in the middle
 (`pgedge-postgresql-17-lolor`). ACE is version-independent: `pgedge-ace` on both.
+PostGIS is the exception that is not a pgEdge product at all (`ExtensionSpec.pgedge
+= False`): its package names come from `package_templates` — `postgis36_17` on
+RHEL, `postgresql-17-postgis-3` on Debian — it builds with autotools not PGXS
+(`build_style="autotools"`), pulls GEOS/PROJ/GDAL via `build_deps`, and is pinned
+to the 3.6 series (`version_series="3.6"`): a source build resolves the newest
+in-series tag with `resolve_source_ref`/`latest_series_tag` and refuses a ref
+outside 3.6.x.
+
+**Product remotes are overridable.** The git remotes for spock, lolor,
+snowflake, ace and postgis are not hardcoded at their use sites — they resolve
+through `aspects/repositories.py` (`repo_for(product)`), which reads
+`configuration/repository.json` and falls back to the public pgEdge URL when a
+product is absent or the file is missing. This is how a private mirror or
+`pgEdge/spock-priv` is used in place of `pgEdge/spock` without a flag. The file
+holds **URLs only** — a private remote authenticates through the host's own git
+setup (SSH deploy key or credential helper), never a token in the repo. Both the
+`git@github.com:owner/name.git` and HTTPS forms work. The zodan raw URL
+(`spock_management._spock_raw_url`) derives its `owner/name` from the configured
+Spock remote, so it follows the override too; for a private remote its anonymous
+fetch will 403, but `stage_zodan` tries the on-host source-build checkout first
+(already cloned with the host's git credentials), so the raw URL is only a
+fallback for public mirrors. Anything cloning a product must go through
+`repo_for`, never a literal URL.
 
 ## Testing model
 

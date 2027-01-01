@@ -1,0 +1,7 @@
+schema_ddl_sent|true
+table_is_on_every_node|true
+every_node_inserted|true
+every_row_on_every_node|true
+each_nodes_ids_carry_one_node_id|true
+no_two_nodes_share_a_node_id|true
+ids_increase_within_a_node|true

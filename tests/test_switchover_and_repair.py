@@ -277,6 +277,12 @@ def test_the_transport_sends_keepalives(monkeypatch):
         def set_missing_host_key_policy(self, policy):
             pass
 
+        def load_host_keys(self, path):
+            calls["known_hosts"] = path
+
+        def load_system_host_keys(self):
+            pass
+
         def connect(self, **kwargs):
             calls["connect"] = kwargs
 

@@ -276,6 +276,18 @@ def collect_node(executor, plan, node):
             entry["problems"].append(
                 f"{len(replicating)}/{expected_peers} subscriptions replicating"
             )
+
+        # A table stuck mid-sync (not 'ready') is how a resync loop shows up —
+        # the kind the whole-schema repset add used to start over an extension
+        # table. Reported so repeated snapshots reveal one that never clears.
+        resyncing = spock_management.tables_resyncing(executor, plan, node)
+        entry["tables_resyncing"] = resyncing
+        if resyncing:
+            entry["problems"].append(
+                "table sync not finished (a resync loop if it persists): "
+                + ", ".join(f"{r['schema']}.{r['table']} [{r['status']}]"
+                            for r in resyncing)
+            )
         if in_recovery:
             entry["problems"].append(
                 "a Spock node is in recovery — Patroni has failed over and this "

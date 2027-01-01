@@ -1,0 +1,5 @@
+snowflake_installed|true
+dblink_installed|true
+node_id_is_set|true
+id_carries_this_node_id|true
+id_carries_the_time|true

@@ -23,6 +23,8 @@ A full-table hash would also work and be simpler, but it can only ever answer
 "the same or not" — it cannot say which rows, which is the answer you need.
 """
 
+import re
+
 from aspects import pg_server_management as pg
 from aspects import spock_operations
 
@@ -30,12 +32,21 @@ DEFAULT_BUCKETS = 64
 
 # Chopping the trailing 's' gives "indexe", so name the singulars explicitly.
 SINGULAR = {"columns": "column", "indexes": "index",
-            "constraints": "constraint"}
-# Cap the rows pulled back when drilling into a mismatching bucket, so a table
-# that has diverged wholesale reports a bounded sample rather than hanging.
-# A bucket that hits the cap is reported as such: a silent sample once hid
-# 67 of 100 diverged rows in a million-row table.
-MAX_ROWS_PER_BUCKET = 5000
+            "constraints": "constraint", "functions": "function"}
+# Drilling down splits the differing buckets into cells of about this many rows
+# and reads only the cells that disagree, so the cost is a fixed number of
+# scans however many buckets differ. One scan per bucket took 98 seconds on a
+# million rows.
+ROWS_PER_CELL = 100
+# At most this many cells are asked for in one scan, and named in one query: the
+# list travels on a command line, which has a length limit.
+MAX_CELLS = 100_000
+CELLS_PER_QUERY = 5000
+# Cap the rows read from each node, so a table that has diverged wholesale
+# reports a bounded sample rather than hanging. Cells are read whole or not at
+# all, so every key listed is a real difference, and what was left out is
+# reported: a silent sample once hid 67 of 100 diverged rows.
+MAX_DRILL_ROWS = 100_000
 
 # The alias every row query uses for the table. `t` was the alias once, and
 # `md5(t::text)` on a table with a column named t hashed that one column
@@ -51,12 +62,35 @@ def _lit(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
+_TABLE = re.compile(r'''^(?:("(?:[^"]|"")+"|[^."]+)\.)?("(?:[^"]|"")+"|.+)$''')
+
+
 def _split_table(table):
-    """Split 'schema.table' into its parts, defaulting the schema to public."""
-    if "." in table:
-        schema, _, name = table.partition(".")
-        return schema, name
-    return "public", table
+    """Split 'schema.table' into its parts, defaulting the schema to public.
+
+    The name is taken as written, as the catalog has it: public.Orders is the
+    table "Orders". Quoting it, public."Orders", means the same.
+    """
+    match = _TABLE.match(table)
+    if not match:
+        return "public", table
+
+    def bare(part):
+        if part.startswith('"') and part.endswith('"') and len(part) > 2:
+            return part[1:-1].replace('""', '"')
+        return part
+    return bare(match.group(1) or "public"), bare(match.group(2))
+
+
+def _ident(name):
+    """An identifier for SQL, quoted only where PostgreSQL would fold it."""
+    if re.fullmatch(r"[a-z_][a-z0-9_]*", name):
+        return name
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _qualified(table):
+    return ".".join(_ident(part) for part in _split_table(table))
 
 
 # A portable 32-bit bucket from any text: take the first 8 hex digits of the
@@ -200,16 +234,26 @@ def repset_diff(executor_for, plan, repset="default", schema="public"):
 
 def _schema_fingerprint(executor, plan, node, schema):
     """One row per object, hashed — a comparable digest of a node's schema."""
+    # format_type, not information_schema: that one leaves out the scale of a
+    # numeric and calls every array "ARRAY", so numeric(12,2) against
+    # numeric(12,4) and text[] against int[] were reported as OK.
     columns = pg.dict_rows(
         executor, node.bin_dir, node.pg_port, plan.db_user,
-        f"SELECT c.table_name || '.' || c.column_name, "
-        f"  c.data_type || ':' || coalesce(c.character_maximum_length::text, '-') "
-        f"    || ':' || coalesce(c.numeric_precision::text, '-') "
-        f"    || ':' || c.is_nullable "
-        f"    || ':' || coalesce(c.column_default, '-') "
-        f"FROM information_schema.columns c "
-        f"WHERE c.table_schema = {_lit(schema)} "
-        f"ORDER BY 1;",
+        f"SELECT c.relname || '.' || a.attname, "
+        f"  format_type(a.atttypid, a.atttypmod) "
+        f"    || CASE WHEN a.attnotnull THEN ' not null' ELSE '' END "
+        f"    || CASE WHEN a.attidentity <> '' "
+        f"       THEN ' identity ' || a.attidentity::text ELSE '' END "
+        f"    || CASE WHEN a.attgenerated <> '' "
+        f"       THEN ' generated ' || a.attgenerated::text ELSE '' END "
+        f"    || coalesce(' default ' || translate("
+        f"       pg_get_expr(d.adbin, d.adrelid), chr(10) || chr(13), '  '), '') "
+        f"FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
+        f"LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid "
+        f"  AND d.adnum = a.attnum "
+        f"WHERE c.relnamespace = {_lit(schema)}::regnamespace "
+        f"AND c.relkind IN ('r', 'p', 'v', 'm', 'f') "
+        f"AND a.attnum > 0 AND NOT a.attisdropped ORDER BY 1;",
         ["object", "definition"], dbname=plan.db_name, node=node.name,
     )
     indexes = pg.dict_rows(
@@ -224,7 +268,24 @@ def _schema_fingerprint(executor, plan, node, schema):
         f"WHERE connamespace = {_lit(schema)}::regnamespace ORDER BY 1;",
         ["object", "definition"], dbname=plan.db_name, node=node.name,
     )
-    if columns is None or indexes is None or constraints is None:
+    # Hashed, because a body runs over many lines. Functions that belong to an
+    # extension are left to the extension's version. An aggregate has no
+    # definition to ask for, so its result type stands in.
+    functions = pg.dict_rows(
+        executor, node.bin_dir, node.pg_port, plan.db_user,
+        f"SELECT p.proname || '(' || pg_get_function_identity_arguments(p.oid) "
+        f"    || ')', "
+        f"  CASE WHEN p.prokind = 'a' THEN 'aggregate ' "
+        f"    || format_type(p.prorettype, NULL) "
+        f"  ELSE md5(pg_get_functiondef(p.oid)) END "
+        f"FROM pg_proc p WHERE p.pronamespace = {_lit(schema)}::regnamespace "
+        f"AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.objid = p.oid "
+        f"  AND e.classid = 'pg_proc'::regclass AND e.deptype = 'e') "
+        f"ORDER BY 1;",
+        ["object", "definition"], dbname=plan.db_name, node=node.name,
+    )
+    if columns is None or indexes is None or constraints is None \
+            or functions is None:
         # A node that cannot be asked is not a node with an empty schema:
         # reporting every object as "missing on n2" sent an operator looking
         # for DDL drift during an outage.
@@ -233,11 +294,12 @@ def _schema_fingerprint(executor, plan, node, schema):
         "columns": {r["object"]: r["definition"] for r in columns},
         "indexes": {r["object"]: r["definition"] for r in indexes},
         "constraints": {r["object"]: r["definition"] for r in constraints},
+        "functions": {r["object"]: r["definition"] for r in functions},
     }
 
 
 def schema_diff(executor_for, plan, schema="public"):
-    """Compare column, index and constraint definitions across nodes.
+    """Compare column, index, constraint and function definitions.
 
     Compared against the first Spock node as the reference, because in a
     multi-master cluster there is no authoritative copy — the report says
@@ -269,7 +331,7 @@ def schema_diff(executor_for, plan, schema="public"):
         if name == reference_name:
             continue
         node_diff = {}
-        for category in ("columns", "indexes", "constraints"):
+        for category in SINGULAR:
             ref, other = reference[category], fingerprint[category]
             missing = sorted(set(ref) - set(other))
             extra = sorted(set(other) - set(ref))
@@ -288,10 +350,10 @@ def schema_diff(executor_for, plan, schema="public"):
                     problems.append(f"{name}: {noun} {key} is present but "
                                     f"absent on {reference_name}")
                 for key in changed:
-                    problems.append(
-                        f"{name}: {noun} {key} differs from "
-                        f"{reference_name} ({ref[key]!r} vs {other[key]!r})"
-                    )
+                    detail = ("" if category == "functions" else
+                              f" ({ref[key]!r} vs {other[key]!r})")
+                    problems.append(f"{name}: {noun} {key} differs from "
+                                    f"{reference_name}{detail}")
         if node_diff:
             differences[name] = node_diff
 
@@ -299,7 +361,7 @@ def schema_diff(executor_for, plan, schema="public"):
         "schema": schema,
         "reference": reference_name,
         "object_counts": {
-            n: {c: len(f[c]) for c in ("columns", "indexes", "constraints")}
+            n: {c: len(f[c]) for c in SINGULAR}
             for n, f in fingerprints.items()
         },
         "differences": differences,
@@ -313,11 +375,12 @@ def schema_diff(executor_for, plan, schema="public"):
 
 
 def primary_key_columns(executor, plan, node, table):
-    """Ordered primary key columns for a table, or [] when it has none."""
+    """Ordered primary key columns, quoted for SQL where they need it, or []
+    when the table has none."""
     schema, name = _split_table(table)
     result = pg.rows(
         executor, node.bin_dir, node.pg_port, plan.db_user,
-        f"SELECT a.attname FROM pg_index i "
+        f"SELECT quote_ident(a.attname) FROM pg_index i "
         f"JOIN pg_class c ON c.oid = i.indrelid "
         f"JOIN pg_namespace n ON n.oid = c.relnamespace "
         f"JOIN unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true "
@@ -351,34 +414,136 @@ def _bucket_checksums(executor, plan, node, table, pk_columns, buckets,
         executor, node.bin_dir, node.pg_port, plan.db_user,
         f"SELECT {bucket} AS bucket, count(*)::text, "
         f"  md5(string_agg(md5({ROW}::text), '' ORDER BY {order})) "
-        f"FROM {table} {ROW} {filter_clause}"
+        f"FROM {_qualified(table)} {ROW} {filter_clause}"
         f"GROUP BY 1 ORDER BY 1;",
         ["bucket", "rows", "digest"],
         dbname=plan.db_name, node=node.name,
     )
 
 
-def _bucket_rows(executor, plan, node, table, pk_columns, buckets, bucket,
-                 where=None):
-    """Per-row digests inside one bucket, for locating exact divergence.
+def _cell_expr(pk_columns, buckets, fan):
+    """Which cell a row is in: its bucket, split `fan` ways by other digits of
+    the same hash. With a fan of 1 a cell is a bucket."""
+    key = _key_expr(pk_columns)
+    bucket = _bucket_expr(key, buckets)
+    if fan == 1:
+        return bucket
+    part = f"('x' || substr(md5({key}), 9, 7))::bit(28)::int % {fan}"
+    return f"(({bucket})::bigint * {fan} + {part})"
 
-    Returns ({pk: digest}, capped): capped is True when the bucket held more
-    rows than MAX_ROWS_PER_BUCKET and the map is only the first slice.
-    """
-    bucket_expr = _bucket_expr(_key_expr(pk_columns), buckets)
+
+def _where(conditions):
+    kept = [c for c in conditions if c]
+    return f"WHERE {' AND '.join(kept)} " if kept else ""
+
+
+def _parens(where):
+    # In "bucket = 3 AND id = 5 OR id = 7" the OR would escape the bucket and
+    # list the row once for every bucket drilled into.
+    return f"({where})" if where else ""
+
+
+def _cell_checksums(executor, plan, node, table, pk_columns, buckets, fan,
+                    differing, where=None):
+    """{cell: (rows, digest)} for every cell of the differing buckets."""
     order = ", ".join(f"{ROW}.{c}" for c in pk_columns)
-    filter_clause = f"AND {where} " if where else ""
-
+    only = ""
+    if len(differing) <= CELLS_PER_QUERY:
+        only = (f"{_bucket_expr(_key_expr(pk_columns), buckets)} "
+                f"IN ({', '.join(differing)})")
     result = pg.dict_rows(
         executor, node.bin_dir, node.pg_port, plan.db_user,
-        f"SELECT {_pk_render(pk_columns)}, md5({ROW}::text) FROM {table} {ROW} "
-        f"WHERE {bucket_expr} = {bucket} {filter_clause}"
-        f"ORDER BY {order} LIMIT {MAX_ROWS_PER_BUCKET + 1};",
-        ["pk", "digest"], dbname=plan.db_name, node=node.name,
+        f"SELECT {_cell_expr(pk_columns, buckets, fan)} AS cell, "
+        f"  count(*)::text, "
+        f"  md5(string_agg(md5({ROW}::text), '' ORDER BY {order})) "
+        f"FROM {_qualified(table)} {ROW} {_where([only, _parens(where)])}"
+        f"GROUP BY 1;",
+        ["cell", "rows", "digest"], dbname=plan.db_name, node=node.name,
     )
-    result = result or []
-    capped = len(result) > MAX_ROWS_PER_BUCKET
-    return {r["pk"]: r["digest"] for r in result[:MAX_ROWS_PER_BUCKET]}, capped
+    if result is None:
+        return None
+    return {r["cell"]: (r["rows"], r["digest"]) for r in result}
+
+
+def _cell_rows(executor, plan, node, table, pk_columns, buckets, fan, cells,
+               where=None):
+    """{primary key: row digest} for every row in the given cells."""
+    found = {}
+    for start in range(0, len(cells), CELLS_PER_QUERY):
+        chunk = ", ".join(cells[start:start + CELLS_PER_QUERY])
+        inside = f"{_cell_expr(pk_columns, buckets, fan)} IN ({chunk})"
+        result = pg.dict_rows(
+            executor, node.bin_dir, node.pg_port, plan.db_user,
+            f"SELECT {_pk_render(pk_columns)}, md5({ROW}::text) "
+            f"FROM {_qualified(table)} {ROW} "
+            f"{_where([inside, _parens(where)])};",
+            ["pk", "digest"], dbname=plan.db_name, node=node.name,
+        )
+        if result is None:
+            return None
+        found.update((r["pk"], r["digest"]) for r in result)
+    return found
+
+
+def _key_order(key):
+    """Numeric keys in numeric order, everything else as text after them."""
+    return (0, int(key), "") if re.fullmatch(r"-?\d+", key) else (1, 0, key)
+
+
+def _drill(executor_for, plan, reference, other, table, pk_columns, buckets,
+           differing, ref_buckets, other_buckets, where=None):
+    """Find the rows behind a set of differing buckets.
+
+    Returns (keys, skipped): the differing primary keys by kind, and how many
+    rows were in cells left unread because of MAX_DRILL_ROWS. None when a node
+    could not be read, which is not the same as a node with no rows.
+    """
+    def size(bucket):
+        return max(int(b.get(bucket, ("0", ""))[0])
+                   for b in (ref_buckets, other_buckets))
+
+    largest = max(size(b) for b in differing)
+    fan = max(1, min(-(-largest // ROWS_PER_CELL),
+                     MAX_CELLS // len(differing)))
+    if fan == 1:
+        ref_cells = {b: ref_buckets[b] for b in differing if b in ref_buckets}
+        other_cells = {b: other_buckets[b] for b in differing
+                       if b in other_buckets}
+    else:
+        ref_cells, other_cells = (
+            _cell_checksums(executor_for(n), plan, n, table, pk_columns,
+                            buckets, fan, differing, where)
+            for n in (reference, other))
+        if ref_cells is None or other_cells is None:
+            return None
+
+    wanted, skipped, budget = [], 0, MAX_DRILL_ROWS
+    for cell in sorted(set(ref_cells) | set(other_cells), key=int):
+        if ref_cells.get(cell) == other_cells.get(cell):
+            continue
+        rows = max(int(c.get(cell, ("0", ""))[0])
+                   for c in (ref_cells, other_cells))
+        if rows > budget:
+            skipped += rows
+            continue
+        budget -= rows
+        wanted.append(cell)
+
+    ref_rows, other_rows = (
+        _cell_rows(executor_for(n), plan, n, table, pk_columns, buckets, fan,
+                   wanted, where)
+        for n in (reference, other))
+    if ref_rows is None or other_rows is None:
+        return None
+    return {
+        "only_on_reference": sorted(set(ref_rows) - set(other_rows),
+                                    key=_key_order),
+        "only_on_node": sorted(set(other_rows) - set(ref_rows),
+                               key=_key_order),
+        "different_values": sorted(
+            (k for k in set(ref_rows) & set(other_rows)
+             if ref_rows[k] != other_rows[k]), key=_key_order),
+    }, skipped
 
 
 def table_diff(executor_for, plan, table, buckets=DEFAULT_BUCKETS, where=None,
@@ -398,6 +563,15 @@ def table_diff(executor_for, plan, table, buckets=DEFAULT_BUCKETS, where=None,
     reference = plan.node(reference) if reference else nodes[0]
     pk_columns = primary_key_columns(executor_for(reference), plan, reference, table)
     if not pk_columns:
+        exists = pg.scalar(
+            executor_for(reference), reference.bin_dir, reference.pg_port,
+            plan.db_user,
+            f"SELECT to_regclass({_lit(_qualified(table))}) IS NOT NULL;",
+            dbname=plan.db_name, node=reference.name, default="",
+        )
+        if exists == "f":
+            return False, {"table": table, "problems": [
+                f"{table} does not exist on {reference.name}"]}
         return False, {
             "table": table,
             "problems": [
@@ -456,30 +630,15 @@ def table_diff(executor_for, plan, table, buckets=DEFAULT_BUCKETS, where=None,
         )
 
         if drill_down:
-            differing_keys = {"only_on_reference": [], "only_on_node": [],
-                              "different_values": []}
-            capped = []
-            for bucket in differing:
-                ref_map, ref_capped = _bucket_rows(
-                    executor_for(reference), plan, reference, table,
-                    pk_columns, buckets, bucket, where,
-                )
-                node_map, node_capped = _bucket_rows(
-                    executor_for(plan.node(name)), plan, plan.node(name), table,
-                    pk_columns, buckets, bucket, where,
-                )
-                if ref_capped or node_capped:
-                    capped.append(bucket)
-                differing_keys["only_on_reference"] += sorted(
-                    set(ref_map) - set(node_map)
-                )
-                differing_keys["only_on_node"] += sorted(
-                    set(node_map) - set(ref_map)
-                )
-                differing_keys["different_values"] += sorted(
-                    k for k in set(ref_map) & set(node_map)
-                    if ref_map[k] != node_map[k]
-                )
+            drilled = _drill(executor_for, plan, reference, plan.node(name),
+                             table, pk_columns, buckets, differing,
+                             reference_buckets, node_buckets, where)
+            if drilled is None:
+                problems.append(f"{name}: the differing rows could not be "
+                                f"read, so they are not listed")
+                mismatches[name]["incomplete"] = True
+                continue
+            differing_keys, skipped = drilled
             mismatches[name]["keys"] = differing_keys
             counts = {k: len(v) for k, v in differing_keys.items()}
             problems.append(
@@ -488,13 +647,12 @@ def table_diff(executor_for, plan, table, buckets=DEFAULT_BUCKETS, where=None,
                 f"{counts['only_on_node']}, same key but different values: "
                 f"{counts['different_values']}"
             )
-            if capped:
-                mismatches[name]["capped_buckets"] = capped
+            if skipped:
+                mismatches[name]["incomplete"] = True
                 problems.append(
-                    f"{name}: {len(capped)} differing bucket(s) hold more than "
-                    f"{MAX_ROWS_PER_BUCKET} rows, so the key list above is "
-                    f"incomplete — rerun with --buckets "
-                    f"{buckets * 16} or narrow with --where"
+                    f"{name}: the key list above is incomplete — it stops at "
+                    f"{MAX_DRILL_ROWS} rows read, and about {skipped} more "
+                    f"are in groups that differ; narrow with --where"
                 )
 
     return (not mismatches and not problems), {
@@ -516,7 +674,7 @@ def _table_columns(executor, plan, node, table):
     schema, name = _split_table(table)
     return pg.rows(
         executor, node.bin_dir, node.pg_port, plan.db_user,
-        f"SELECT a.attname, format_type(a.atttypid, a.atttypmod), "
+        f"SELECT quote_ident(a.attname), format_type(a.atttypid, a.atttypmod), "
         f"  a.attidentity, a.attgenerated "
         f"FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
         f"JOIN pg_namespace n ON n.oid = c.relnamespace "
@@ -555,11 +713,11 @@ def _merge_rows(executor, plan, source, target, table, pk_columns, keys,
     merged = 0
     for start in range(0, len(keys), MERGE_CHUNK):
         chunk = keys[start:start + MERGE_CHUNK]
-        remote = (f"SELECT {names} FROM {table} {ROW} "
+        remote = (f"SELECT {names} FROM {_qualified(table)} {ROW} "
                   f"WHERE ({_pk_render(pk_columns)}) IN "
                   f"({', '.join(_lit(k) for k in chunk)})")
         sql = (f"SELECT spock.repair_mode(true); "
-               f"INSERT INTO {table} ({names}) {overriding}"
+               f"INSERT INTO {_qualified(table)} ({names}) {overriding}"
                f"SELECT {names} FROM dblink({_lit(dsn)}, {_lit(remote)}) "
                f"AS {ROW}({definition}) {conflict};")
         code, output = pg.psql(
@@ -629,7 +787,8 @@ def table_repair(executor_for, plan, table, source_node_name, target_node_names=
                 f"via {subscription}"
             )
         ok, output = spock_operations.sub_resync_table(
-            executor, plan, target, subscription, table, truncate=True
+            executor, plan, target, subscription, _qualified(table),
+            truncate=True
         )
         results.append({"node": target.name, "subscription": subscription,
                         "ok": ok, "output": output[:1000]})
@@ -638,7 +797,7 @@ def table_repair(executor_for, plan, table, source_node_name, target_node_names=
             continue
 
         synced, message = spock_operations.table_wait_for_sync(
-            executor, plan, target, subscription, table
+            executor, plan, target, subscription, _qualified(table)
         )
         if not synced:
             problems.append(
@@ -671,11 +830,10 @@ def _merge_repair(executor_for, plan, table, source, targets, run_logger=None):
             results.append({"node": target.name, "ok": True,
                             "output": "already in agreement — nothing merged"})
             continue
-        if mismatch.get("capped_buckets"):
+        if mismatch.get("incomplete"):
             problems.append(
-                f"{target.name}: the diff could not list every differing row "
-                f"(buckets over {MAX_ROWS_PER_BUCKET} rows); merge refused — "
-                f"rerun with more --buckets, or repair with truncate")
+                f"{target.name}: the diff could not list every differing row; "
+                f"merge refused — repair with truncate instead")
             continue
         keys = sorted(set(mismatch["keys"]["only_on_reference"])
                       | set(mismatch["keys"]["different_values"]))

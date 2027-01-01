@@ -65,24 +65,32 @@ INSERT INTO customers (id, name, email, region)
 SELECT {offset} + g,
        'customer-' || ({offset} + g),
        'c' || ({offset} + g) || '@example.test',
-       (ARRAY['emea','apac','amer'])[1 + (g %% 3)]
+       (ARRAY['emea','apac','amer'])[1 + (g % 3)]
 FROM generate_series(1, {rows}) g
 ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO orders (id, customer_id, total_cents, status)
-SELECT {offset} + g, {offset} + g, (g * 997) %% 50000,
-       (ARRAY['new','paid','shipped'])[1 + (g %% 3)]
+SELECT {offset} + g, {offset} + g, (g * 997) % 50000,
+       (ARRAY['new','paid','shipped'])[1 + (g % 3)]
 FROM generate_series(1, {rows}) g
 ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO order_items (id, order_id, sku, quantity, price_cents)
-SELECT {offset} + g, {offset} + g, 'SKU-' || (g %% 250), 1 + (g %% 4),
-       (g * 331) %% 20000
+SELECT {offset} + g, {offset} + g, 'SKU-' || (g % 250), 1 + (g % 4),
+       (g * 331) % 20000
 FROM generate_series(1, {rows}) g
 ON CONFLICT (id) DO NOTHING;
 """
 
 SAMPLE_TABLES = ("order_items", "orders", "customers")  # drop order
+
+# What each workload creates, in drop order: the only tables install may put in
+# a replication set and remove may drop.
+APP_TABLES = {
+    "pgbench": ("pgbench_history", "pgbench_accounts", "pgbench_tellers",
+                "pgbench_branches"),
+    "sample": SAMPLE_TABLES,
+}
 
 
 def node_offset(plan, node, span=1_000_000_000):
@@ -138,22 +146,36 @@ def install(executor_for, plan, app="pgbench", scale=1, rows=1000,
         return False, {"app": app, "results": results, "problems": problems}
 
     warnings = []
+
     if add_to_repset:
         if run_logger:
             run_logger.info("    adding tables to the default replication set")
-        ok, output, no_pk = spock_operations.repset_add_all_tables(
-            executor_for(first), plan, first, "default", ("public",),
-            sync_data=True,
-        )
-        results.append({"node": first.name, "step": "repset-add-all-tables",
-                        "ok": ok, "detail": output[:500]})
-        if not ok:
-            problems.append(f"{first.name}: repset-add-all-tables failed")
+        # By name, never the whole schema: the operator's own tables in public
+        # may be out of the set on purpose, and adding them here, on this node
+        # alone, would leave the nodes disagreeing about what replicates.
+        # Referenced tables first, the reverse of the drop order.
+        for table in reversed(APP_TABLES[app]):
+            ok, output = spock_operations.repset_add_table(
+                executor_for(first), plan, first, "default",
+                f"public.{table}", sync_data=True,
+            )
+            # Automatic DDL replication, or an earlier install, can have
+            # added it already.
+            ok = ok or "already" in output.lower()
+            results.append({"node": first.name, "table": table,
+                            "step": "repset-add-table", "ok": ok,
+                            "detail": output.strip()[:500]})
+            if not ok:
+                problems.append(f"{first.name}: adding {table} to the default "
+                                f"replication set failed — "
+                                f"{output.strip()[:200]}")
 
-        # Tables with no primary key are reported as warnings, not failures:
-        # repset_add_all_tables reports every such table in the schema, and a
-        # pre-existing unrelated one must not make installing a workload fail.
-        for entry in no_pk:
+        # A warning, not a failure: the workload is installed and usable.
+        ours = set(APP_TABLES[app])
+        for entry in spock_operations.tables_without_primary_key(
+                executor_for(first), plan, first):
+            if entry["table"] not in ours:
+                continue
             warnings.append(
                 f"{entry['schema']}.{entry['table']} has no primary key — "
                 f"Spock will replicate INSERTs into it but silently drop "
@@ -161,6 +183,32 @@ def install(executor_for, plan, app="pgbench", scale=1, rows=1000,
             )
             if run_logger:
                 run_logger.warn(warnings[-1])
+
+    if app == "pgbench":
+        # pgbench_history's primary key is a plain bigserial, so every node's
+        # sequence starts at 1 and two nodes writing at once collide on the key
+        # — one run aborts and the table diverges. Give each node a disjoint
+        # band, the same device node_offset() gives the sample workload.
+        # Guarded by to_regclass so a node that has not yet received the
+        # sequence is a no-op rather than an error.
+        if run_logger:
+            run_logger.info("    offsetting pgbench_history's key sequence per node")
+        for node in nodes:
+            start = node_offset(plan, node) + 1
+            code, output = pg.psql(
+                executor_for(node), node.bin_dir, node.pg_port, plan.db_user,
+                "SELECT CASE WHEN to_regclass('public.pgbench_history_hid_seq') "
+                "IS NOT NULL THEN setval('public.pgbench_history_hid_seq', "
+                f"{start}, false) END;",
+                dbname=plan.db_name, node=node.name, check=False,
+            )
+            results.append({"node": node.name, "step": "history-seq-offset",
+                            "ok": code == 0, "detail": output.strip()[:200]})
+            if code != 0:
+                problems.append(
+                    f"{node.name}: offsetting pgbench_history's sequence failed "
+                    f"— {output.strip()[:200]}"
+                )
 
     return (not problems), {"app": app, "seeded_on": first.name,
                             "results": results, "problems": problems,
@@ -223,10 +271,7 @@ def remove(executor_for, plan, app="pgbench", run_logger=None):
     if app not in APPS:
         return False, {"problems": [f"unknown app {app!r}"]}
 
-    tables = (
-        ("pgbench_history", "pgbench_accounts", "pgbench_tellers", "pgbench_branches")
-        if app == "pgbench" else SAMPLE_TABLES
-    )
+    tables = APP_TABLES[app]
     results, problems = [], []
 
     for node in plan.spock_nodes:

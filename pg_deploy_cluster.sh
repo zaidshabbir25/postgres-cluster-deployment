@@ -75,12 +75,14 @@ Versions
   --pg-major N              PostgreSQL major version                       [17]
   --pg-version X.Y          exact version; required for --mode source
   --spock-major 50|60       Spock major version                            [50]
-  --pg-extensions LIST      optional pgEdge add-ons, comma-separated       [none]
-                            pgedge-lolor, pgedge-snowflake, pgedge-ace, or none.
-                            Each entry may say how it arrives and what to build,
-                            as name:mode[@ref] — pgedge-lolor:source@v1.2.0. The
-                            mode defaults to --mode. ace is a command-line tool
-                            rather than an in-database extension.
+  --pg-extensions LIST      optional add-ons, comma-separated              [none]
+                            pgedge-lolor, pgedge-snowflake, pgedge-ace,
+                            postgis, or none. Each entry may say how it arrives
+                            and what to build, as name:mode[@ref] —
+                            pgedge-lolor:source@v1.2.0. The mode defaults to
+                            --mode. ace is a command-line tool rather than an
+                            in-database extension; postgis is upstream PostGIS,
+                            pinned to the 3.6 series (newest 3.6.x when built).
 
 Database
   --db-name NAME                                                           [postgres]
@@ -139,11 +141,11 @@ Cleanup
                             node, un-replicated WAL, or a failed un-wiring
   --yes                     with --remove-node or --cleanup, skip the prompt
 
-  --add-component LIST      add pgedge-lolor, pgedge-snowflake or pgedge-ace to a
-                            cluster that is already running, and exit. Each entry
-                            may say how it arrives and what to build, as
-                            name:mode[@ref]. lolor needs a restart to take
-                            effect, which --restart does one node at a time.
+  --add-component LIST      add pgedge-lolor, pgedge-snowflake, pgedge-ace or
+                            postgis to a cluster that is already running, and
+                            exit. Each entry may say how it arrives and what to
+                            build, as name:mode[@ref]. lolor needs a restart to
+                            take effect, which --restart does one node at a time.
   --restart                 with --add-component, restart the nodes that need it
 
   --health_check LIST       after a cluster is deployed, check each component
@@ -151,8 +153,8 @@ Cleanup
                             ace, upstream, or all. A component name runs both
                             the cases written for the running cluster and the
                             component's own suite, cloned fresh at the cluster's
-                            ref (spock-upstream, lolor-upstream; either can be
-                            named alone). Each works in its own directory under
+                            ref (spock-upstream, lolor-upstream,
+                            snowflake-upstream; either can be named alone). Each works in its own directory under
                             /opt/pgedge/regression and is reported separately.
                             ace-integration (ACE's Go suite, in containers of
                             its own) runs only when named; it never reads the
@@ -186,6 +188,20 @@ Cleanup
                             when there is no cluster state to remove.
   --purge                   with --cleanup, also uninstall the pgEdge packages
                             and repository
+
+Keeping components current
+  check_updates             list every installed component whose version is
+                            behind what is now available, in a table of
+                            component / installed version / latest version.
+                            Packaged components are compared against the pgEdge
+                            repository; source-built ones against the latest
+                            release tag on their GitHub repository. Read-only.
+  <component> upgrade       install or build the newer version of one component
+                            (postgresql, spock, lolor, snowflake or ace) on
+                            every host, then print the restart and extension-
+                            update steps. Nothing is restarted for you.
+                            Both take --cluster; check_updates also takes
+                            --json and --no-refresh.
 
 Other commands
   ./pg_cluster_ctl.sh       operate a deployed cluster:
@@ -617,6 +633,34 @@ SYNC_COUNT=""
 SYNC_STRICT=false
 CLUSTER_NAME=""
 NO_PATRONI=false
+CHECK_UPDATES=false
+UPGRADE_COMPONENT=""
+UPDATE_ARGS=()
+
+# Positional update verbs: `check_updates`, and `<component> upgrade`. These are
+# commands rather than flags, so they are recognised before the flag parser and
+# consume their own (small) set of options, bypassing the deployment flags.
+if [[ "${1:-}" == "check_updates" || "${1:-}" == "check-updates" ]]; then
+  CHECK_UPDATES=true; INTERACTIVE=false; shift
+elif [[ $# -ge 2 && "${2:-}" == "upgrade" && "${1:-}" != -* ]]; then
+  UPGRADE_COMPONENT="$1"; INTERACTIVE=false; shift 2
+fi
+
+if [[ "$CHECK_UPDATES" == true || -n "$UPGRADE_COMPONENT" ]]; then
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help) usage; exit 0 ;;
+      --cluster) [[ $# -ge 2 ]] || die "--cluster needs a value"
+                 CLUSTER_NAME="$2"; shift 2 ;;
+      --inventory) [[ $# -ge 2 ]] || die "--inventory needs a value"
+                   INVENTORY="$2"; INVENTORY_EXPLICIT=true; shift 2 ;;
+      --db-password) [[ $# -ge 2 ]] || die "--db-password needs a value"
+                     UPDATE_ARGS+=("$1" "$2"); shift 2 ;;
+      --json|--no-refresh) UPDATE_ARGS+=("$1"); shift ;;
+      *) die "unknown option for an update command: $1 (try --help)" ;;
+    esac
+  done
+fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -715,6 +759,58 @@ if [[ "$LIST_TOPOLOGIES" == true ]]; then
   exit 0
 fi
 
+if [[ "$CHECK_UPDATES" == true ]]; then
+  FACTS="$(cluster_facts "$CLUSTER_NAME")"
+  [[ -n "$FACTS" ]] || die "no deployed cluster found — deploy one before checking for updates"
+  IFS='|' read -r FACT_CLUSTER FACT_PG FACT_SPOCK FACT_ALL FACT_MODE \
+    FACT_SPOCK_MAJOR FACT_BRANCH FACT_HA <<<"$FACTS"
+
+  say ""
+  say "${BOLD}Checking for component updates — cluster '$FACT_CLUSTER'${RESET}"
+  rule
+  say "   PostgreSQL : $FACT_PG"
+  say "   Spock      : spock${FACT_SPOCK_MAJOR}"
+  say "   Install    : $FACT_MODE"
+  rule
+  say ""
+  say "${DIM}Packaged components are checked against the configured pgEdge"
+  say "repository; source-built ones against the latest release tag on their"
+  say "GitHub repository. Nothing is changed.${RESET}"
+  say ""
+
+  exec python3 -m deployment.cli check-updates \
+    --inventory "$INVENTORY" \
+    ${CLUSTER_NAME:+--cluster "$CLUSTER_NAME"} \
+    "${UPDATE_ARGS[@]+"${UPDATE_ARGS[@]}"}"
+fi
+
+if [[ -n "$UPGRADE_COMPONENT" ]]; then
+  FACTS="$(cluster_facts "$CLUSTER_NAME")"
+  [[ -n "$FACTS" ]] || die "no deployed cluster found — deploy one before upgrading a component"
+  IFS='|' read -r FACT_CLUSTER FACT_PG FACT_SPOCK FACT_ALL FACT_MODE \
+    FACT_SPOCK_MAJOR FACT_BRANCH FACT_HA <<<"$FACTS"
+
+  say ""
+  say "${BOLD}Upgrading $UPGRADE_COMPONENT on cluster '$FACT_CLUSTER'${RESET}"
+  rule
+  say "   PostgreSQL : $FACT_PG"
+  say "   Spock      : spock${FACT_SPOCK_MAJOR}"
+  say "   Install    : $FACT_MODE"
+  rule
+  say ""
+  say "${DIM}The newer version is installed or built on every host. It does not"
+  say "take effect until PostgreSQL restarts — which this does not do for you:"
+  say "the command prints the restart and extension-update steps when it is"
+  say "done.${RESET}"
+  say ""
+
+  exec python3 -m deployment.cli upgrade-component \
+    --component "$UPGRADE_COMPONENT" \
+    --inventory "$INVENTORY" \
+    ${CLUSTER_NAME:+--cluster "$CLUSTER_NAME"} \
+    "${UPDATE_ARGS[@]+"${UPDATE_ARGS[@]}"}"
+fi
+
 if [[ -n "$TOPOLOGY" ]]; then
   [[ -z "$ADD_NODE$REMOVE_NODE$HEALTH_CHECK$ADD_COMPONENT" ]] \
     || die "--topology deploys a cluster; it does not combine with the operations that change one"
@@ -785,6 +881,42 @@ if [[ -n "$ADD_COMPONENT" ]]; then
   say "the command tells you what is left.${RESET}"
   say ""
 
+  # On a manual-build (source) cluster, each new component is compiled on the
+  # hosts, so ask which branch or tag to build it from — the same choice the
+  # deploy wizard makes for Spock. A component that already pins a ref with
+  # @ref, or one asked for as a package, is left as the caller wrote it. On a
+  # packaged cluster there is nothing to build and a ref does not apply, so no
+  # question is asked. A blank answer keeps the component's own default (the
+  # pgEdge extensions default to the cluster's Spock ref; postgis to the
+  # newest 3.6.x tag).
+  if [[ "$FACT_MODE" == "source" ]]; then
+    REBUILT_COMPONENTS=""
+    IFS=',' read -ra _COMPS <<<"$ADD_COMPONENT"
+    for _COMP in "${_COMPS[@]}"; do
+      _COMP="${_COMP//[[:space:]]/}"
+      [[ -n "$_COMP" ]] || continue
+      if [[ "$_COMP" == *"@"* || "$_COMP" == *":packages" || "$_COMP" == *":package" ]]; then
+        REBUILT_COMPONENTS+="${REBUILT_COMPONENTS:+,}$_COMP"
+        continue
+      fi
+      _NAME="${_COMP%%:*}"
+      if [[ "$_NAME" == "postgis" ]]; then
+        _REF="$(ask "   Branch or tag to build $_NAME from — 3.6.x only, blank for newest 3.6.x" "")"
+      else
+        _REF="$(ask "   Branch or tag to build $_NAME from (blank for the default)" "")"
+      fi
+      if [[ -n "$_REF" ]]; then
+        REBUILT_COMPONENTS+="${REBUILT_COMPONENTS:+,}${_NAME}:source@${_REF}"
+      else
+        REBUILT_COMPONENTS+="${REBUILT_COMPONENTS:+,}$_COMP"
+      fi
+    done
+    ADD_COMPONENT="$REBUILT_COMPONENTS"
+    say ""
+    say "${DIM}Building: $ADD_COMPONENT${RESET}"
+    say ""
+  fi
+
   exec python3 -m deployment.cli add-component \
     --components "$ADD_COMPONENT" \
     --inventory "$INVENTORY" \
@@ -822,10 +954,9 @@ if [[ -n "$HEALTH_CHECK" ]]; then
   say "from, into its own directory under /opt/pgedge/regression, and reported"
   say "separately. A suite that cannot run here is skipped with the reason."
   say ""
-  say "spock and lolor point pg_regress at a live node, so they test this"
-  say "cluster. snowflake's harness does too, through a small symlink shim."
-  say "ace starts its own containers: it tests the ACE binary, not this"
-  say "cluster — use 'ace table-diff' for that.${RESET}"
+  say "spock, lolor and snowflake run their cases on a live node, and ace runs"
+  say "its binary against the nodes: they test this cluster. The -upstream"
+  say "suites test the installed library in an instance of their own.${RESET}"
   say ""
   if [[ ",$HEALTH_CHECK," == *,failover,* ]]; then
     say "${BOLD}failover stops the leader of a scope that has a standby${RESET}${DIM}, waits"
@@ -1336,7 +1467,7 @@ if [[ "$INTERACTIVE" == true ]]; then
   say ""
 
   # --- 8. optional add-ons --------------------------------------------
-  say "${BOLD}8) Any optional pgEdge add-ons?${RESET}"
+  say "${BOLD}8) Any optional add-ons?${RESET}"
   say "   ${DIM}lolor      stores large objects in its own schema instead of the"
   say "              catalog, so Spock can replicate them"
   say "   snowflake  int8 sequences that embed a node id, so multi-master nodes"
@@ -1344,27 +1475,43 @@ if [[ "$INTERACTIVE" == true ]]; then
   say "   ace        the Active Consistency Engine: a command-line tool that"
   say "              compares nodes and repairs differences. Not an in-database"
   say "              extension, and independent of the PostgreSQL version"
+  say "   postgis    upstream spatial types and functions, pinned to the 3.6"
+  say "              series (the newest 3.6.x tag when built from source)"
   say "   All are optional and off by default.${RESET}"
   say ""
   PG_EXTENSIONS=""
-  for EXT in lolor snowflake ace; do
-    WANT="$(ask_choice "   Install pgedge-$EXT? (y/n)" "n" y n)"
+  for EXT in lolor snowflake ace postgis; do
+    # postgis is upstream, not a pgEdge package, so it is named plainly.
+    if [[ "$EXT" == "postgis" ]]; then EXT_LABEL="postgis"; else EXT_LABEL="pgedge-$EXT"; fi
+    WANT="$(ask_choice "   Install $EXT_LABEL? (y/n)" "n" y n)"
     [[ "$WANT" == "y" ]] || continue
     # The same choice the cluster itself was given, defaulting to it: a
-    # source-built cluster has no pgEdge repository to install a package from.
+    # source-built cluster has no package repository to install from.
     EXT_MODE="$(ask_choice "     Install $EXT from packages or build from source?" \
                            "$MODE" packages source)"
-    EXT_ENTRY="pgedge-$EXT:$EXT_MODE"
+    EXT_ENTRY="$EXT_LABEL:$EXT_MODE"
     if [[ "$EXT_MODE" == "packages" ]]; then
-      # The channel was settled a moment ago, and it is the channel this
-      # package comes from too — say so rather than leaving it implied.
-      say "     ${DIM}from the ${CHANNEL:-release} channel, like the server itself.${RESET}"
+      if [[ "$EXT" == "postgis" ]]; then
+        say "     ${DIM}from the OS / PGDG packages (the 3.6 series package).${RESET}"
+      else
+        # The channel was settled a moment ago, and it is the channel this
+        # package comes from too — say so rather than leaving it implied.
+        say "     ${DIM}from the ${CHANNEL:-release} channel, like the server itself.${RESET}"
+      fi
     fi
     if [[ "$EXT_MODE" == "source" ]]; then
-      [[ "$EXT" == "ace" ]] && \
+      if [[ "$EXT" == "ace" ]]; then
         say "     ${DIM}ace is written in Go; the toolchain is installed if the host has none.${RESET}"
-      EXT_REF="$(ask "     Which $EXT branch or tag should be built?" "main")"
-      EXT_ENTRY="$EXT_ENTRY@$EXT_REF"
+      elif [[ "$EXT" == "postgis" ]]; then
+        # Pinned to 3.6: the newest in-series tag is resolved automatically, and
+        # GEOS/PROJ/GDAL dev packages are installed before the build.
+        say "     ${DIM}builds the newest 3.6.x tag; GEOS/PROJ/GDAL dev packages are installed first.${RESET}"
+      fi
+      # postgis chooses its own tag from the 3.6 series; everything else asks.
+      if [[ "$EXT" != "postgis" ]]; then
+        EXT_REF="$(ask "     Which $EXT branch or tag should be built?" "main")"
+        EXT_ENTRY="$EXT_ENTRY@$EXT_REF"
+      fi
     fi
     PG_EXTENSIONS="${PG_EXTENSIONS:+$PG_EXTENSIONS,}$EXT_ENTRY"
   done

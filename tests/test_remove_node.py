@@ -127,7 +127,8 @@ def test_a_package_host_fetches_the_removal_script_from_its_branch():
 def test_an_air_gapped_spock50_host_falls_back_to_the_bundled_script(logger):
     plan = plan_with()
     node = plan.node("n3")
-    executor = FakeExecutor(replies={"rev-parse": (False, ""), "curl": (False, "")})
+    executor = FakeExecutor(replies={"rev-parse": (False, ""), "curl": (False, ""),
+                                     "clone --depth 1": (False, "")})
 
     remote, origin = spock_management.stage_zodremove(
         executor, plan, node, "v5_STABLE", run_logger=logger
@@ -143,7 +144,8 @@ def test_an_air_gapped_spock60_host_says_so_rather_than_loading_a_5_x_script():
     columns that spock60 renamed — it would fail at runtime, not at load."""
     plan = plan_with(spock_major="60")
     node = plan.node("n3")
-    executor = FakeExecutor(replies={"rev-parse": (False, ""), "curl": (False, "")})
+    executor = FakeExecutor(replies={"rev-parse": (False, ""), "curl": (False, ""),
+                                     "clone --depth 1": (False, "")})
 
     with pytest.raises(ValueError, match="no removal script is bundled"):
         spock_management.stage_zodremove(executor, plan, node, "main")

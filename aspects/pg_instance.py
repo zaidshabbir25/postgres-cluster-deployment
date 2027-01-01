@@ -17,11 +17,20 @@ identically whichever layer runs it.
 
 import shlex
 
-from aspects import auth_setup, patroni_management, pg_server_management
+from aspects import (auth_setup, data_root, patroni_management,
+                     pg_server_management)
 
 #: Where the postmaster's own early output lands before logging_collector
 #: takes over; also what `logs` falls back to.
 STARTUP_LOG = "logfile"
+
+#: Directories the postmaster opens a Unix socket (and its lock file) in. A
+#: source build has no package to create /var/run/postgresql, and /var/run is
+#: tmpfs that a reboot clears, so the tool must create these itself. /tmp is a
+#: fallback, but PostgreSQL requires *every* listed directory to exist — it
+#: FATALs on the first missing one rather than skipping to the next — so a
+#: missing /var/run/postgresql stops the server even though /tmp is there.
+SOCKET_DIRS = ("/var/run/postgresql", "/tmp")
 
 
 def config_file(node):
@@ -56,9 +65,7 @@ def parameters(plan, node):
     settings.update({
         "port": node.pg_port,
         "listen_addresses": "*",
-        # /tmp is included so a socket connection works even where the
-        # packaged socket directory does not exist.
-        "unix_socket_directories": "/var/run/postgresql,/tmp",
+        "unix_socket_directories": ",".join(SOCKET_DIRS),
     })
     return settings
 
@@ -90,10 +97,8 @@ def initialise(executor, plan, node, run_logger=None):
     superuser password is set by initdb itself, so the very first TCP
     connection with the .pgpass that auth_setup wrote already works.
     """
-    parent = node.data_dir.rstrip("/").rsplit("/", 1)[0] or "/"
-    executor.run(f"mkdir -p {shlex.quote(parent)}", node=node.name)
-    executor.run(f"chown {plan.db_user}:{plan.db_user} {shlex.quote(parent)}",
-                 node=node.name)
+    data_root.claim(executor, data_root.parent_of(node), plan.db_user,
+                    node=node.name)
     pg_server_management.init_cluster(
         executor, node.bin_dir, node.data_dir, plan.db_user,
         guc_parameters=parameters(plan, node), node=node.name,
@@ -117,6 +122,24 @@ def initialise(executor, plan, node, run_logger=None):
 
 def _pg_ctl(node):
     return f"{node.bin_dir}/pg_ctl -D {shlex.quote(node.data_dir)}"
+
+
+def ensure_socket_dirs(executor, plan, node):
+    """Create every unix_socket_directories entry, owned by the db user.
+
+    Runs before each start, not only at init: /var/run is tmpfs that a reboot
+    clears, and a source build has no package to recreate /var/run/postgresql,
+    so without this the postmaster FATALs on the socket lock file after any
+    reboot. Idempotent — mkdir -p and chown on a directory that already exists
+    are no-ops. /tmp is skipped (it always exists and is world-writable).
+    """
+    for directory in SOCKET_DIRS:
+        if directory == "/tmp":
+            continue
+        quoted = shlex.quote(directory)
+        executor.run(f"mkdir -p {quoted}", node=node.name)
+        executor.run(f"chown {plan.db_user}:{plan.db_user} {quoted}",
+                     node=node.name)
 
 
 def is_running(executor, plan, node):
@@ -144,6 +167,7 @@ def start(executor, plan, node, run_logger=None):
     """Start the postmaster. Returns a message."""
     if is_running(executor, plan, node):
         return f"PostgreSQL already running on port {node.pg_port}"
+    ensure_socket_dirs(executor, plan, node)
     pg_server_management.start_server(
         executor, node.bin_dir, node.data_dir, node.pg_port, plan.db_user,
         node=node.name,
@@ -175,13 +199,42 @@ def stop(executor, plan, node, mode="fast"):
 
 
 def restart(executor, plan, node):
-    """Returns (ok, output)."""
+    """Restart the postmaster, recovering across a flaky transport. (ok, output).
+
+    A restart is a stop then a start, and `pg_ctl ... restart` is a single
+    command whose exit status the SSH channel may never deliver: a drop leaves
+    pg_ctl's result unknown and the postmaster in one of three states —
+    restarted, still up (the restart never landed), or stopped partway through
+    with nothing to bring it back. As with `stop`, the end state is the truth,
+    not the exit code. So when the attempt does not report success, we judge by
+    whether the node is up and accepting connections, and if the restart died
+    with the postmaster down we start it ourselves before giving up — a lost
+    reply must not be reported as a failure that also took the node offline.
+    """
+    ensure_socket_dirs(executor, plan, node)
     ok, output = executor.try_run(
         f"{_pg_ctl(node)} -o '-p {node.pg_port}' "
         f"-l {shlex.quote(node.data_dir)}/{STARTUP_LOG} -m fast -w restart",
         user=plan.db_user, node=node.name, timeout=600,
     )
-    return ok, output.strip() or f"PostgreSQL restarted on {node.name}"
+    if ok:
+        return True, output.strip() or f"PostgreSQL restarted on {node.name}"
+
+    # pg_ctl failed or the transport lost its reply. Confirm the real state.
+    detail = (output or "").strip()
+    if not is_running(executor, plan, node):
+        # The restart stopped the old postmaster but never started the new one;
+        # bring it back the way `start` would rather than leaving it down.
+        pg_server_management.start_server(
+            executor, node.bin_dir, node.data_dir, node.pg_port, plan.db_user,
+            node=node.name,
+        )
+    ready, why = wait_for_primary(executor, plan, node)
+    if ready:
+        note = f" (pg_ctl's reply was lost: {detail})" if detail else ""
+        return True, f"PostgreSQL is up on {node.name} after restart{note}"
+    return False, (f"PostgreSQL on {node.name} did not come back after a "
+                   f"restart: {why}" + (f" ({detail})" if detail else ""))
 
 
 def reload(executor, plan, node):

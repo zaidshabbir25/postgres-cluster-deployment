@@ -930,8 +930,9 @@ server and the deployment fails if two of them match. A standby deliberately
 inherits its leader's number: it is a byte-for-byte copy, and a promotion must
 not change the number the ids issued before it were generated under.
 
-For lolor, `lolor.pg_largeobject` and `lolor.pg_largeobject_metadata` are added
-to the default replication set once the extension exists. Without that step
+For lolor, `lolor.pg_largeobject`, `lolor.pg_largeobject_metadata` and, from
+lolor 2.0.0, `lolor.pg_largeobject_description` are added to the default
+replication set once the extension exists. Without that step
 lolor is installed and inert — large objects land in its schema and replicate
 nowhere, which is the one thing it exists to fix.
 
@@ -1233,7 +1234,7 @@ COMPONENT  REF        RESULT   DETAIL
 ---------  ---------  -------  ---------------------------------
 spock      in-tree    PASSED   8/8 passed
 lolor      in-tree    PASSED   4/4 passed
-snowflake  main       SKIPPED  needs the snowflake extension in postgres on n1
+snowflake  in-tree    SKIPPED  needs the snowflake extension in postgres on n1
 ace        installed  FAILED   2/3 passed, 1 failed
 ```
 
@@ -1301,20 +1302,22 @@ This differs per component and changes how a result should be read.
 | spock-upstream | upstream `tests/regress` (40+ cases), cloned fresh at the cluster's branch each run, `make regresscheck` | a scratch instance on the host, **with the Spock library the nodes run** |
 | lolor | 4 cases in `aspects/health_check/suites/lolor/`, the same way as spock | **the deployed mesh** |
 | lolor-upstream | upstream `sql/` + `expected/`, cloned fresh at lolor's ref each run, `make installcheck` | a scratch instance on the host, **with the lolor library the nodes run** |
-| snowflake | upstream `test/runner.py`, cloned fresh at snowflake's ref each run, driven by `EDGE_*` | **two deployed nodes**, through a shim |
+| snowflake | 4 cases in `aspects/health_check/suites/snowflake/`, the same way as spock | **the deployed mesh** |
+| snowflake-upstream | upstream `sql/` + `expected/`, cloned fresh at snowflake's ref each run, `make installcheck` with `--temp-instance` | a scratch instance on the host, **with the snowflake library the nodes run** |
 | ace | the installed `ace` binary: `spock-diff`, `schema-diff public`, `repset-diff default` | **the deployed nodes** |
 | ace-integration | upstream `tests/integration/*.go` via `go test` | **its own containers** — by name only, never in `all` |
 | failover | 4 scenarios in `aspects/health_check/failover.py`: the standby's slot copies, an unplanned failover, a switchover back, cleanup | **the deployed scope and its peers** — by name only, never in `all`, because it stops a leader |
 
 A component's name means everything that checks it: `--health_check spock`
-runs `spock` *and* `spock-upstream`, `lolor` runs both of its halves. Either
+runs `spock` *and* `spock-upstream`; `lolor` and `snowflake` run both of their
+halves. Either
 half can be asked for alone by its full name; `upstream` means every
 `-upstream` suite; `all` is everything except `ace-integration` and
 `failover`.
 
 ### The upstream suites: fetched fresh, every run
 
-`spock-upstream`, `lolor-upstream` and `snowflake` are cloned at the start of
+`spock-upstream`, `lolor-upstream` and `snowflake-upstream` are cloned at the start of
 every run, so the cases are whatever upstream has *today* for the line this
 cluster was built from — never a copy that drifts. The ref follows the
 cluster, not the newest commit anywhere: a spock50 cluster gets `v5_STABLE`,
@@ -1323,12 +1326,13 @@ snowflake get the tag of a source build or their default branch. A newer
 suite would test behaviour the installed extension does not have, and the
 failures it produced would be about version skew rather than the cluster.
 
-Read a `spock-upstream` or `lolor-upstream` verdict for what it is. Both
-suites start a scratch instance — spock's `regresscheck` target does it by
-hand, lolor's Makefile forces `--temp-instance` even for `installcheck` —
+Read an `-upstream` verdict for what it is. These suites start a scratch
+instance — spock's `regresscheck` target does it by hand, lolor's Makefile
+forces `--temp-instance` even for `installcheck`, and for snowflake this tool
+passes it —
 with the **installed** library preloaded. So they prove the build your nodes
 run passes its own tests, on this host, in isolation. They do not touch the
-mesh; the in-tree `spock` and `lolor` cases are for that. The report prints
+mesh; the in-tree `spock`, `lolor` and `snowflake` cases are for that. The report prints
 the distinction under the table rather than leaving it to be inferred:
 
 ```
@@ -1343,7 +1347,7 @@ upstream's `check` is `check: install regresscheck`, and on a cluster host
 the `install` half would put the checkout's `spock.so` over the one every
 node is running.
 
-### spock and lolor: cases written for a cluster that is already running
+### spock, lolor and snowflake: cases written for a cluster that is already running
 
 Neither upstream suite can be pointed *at* a deployed cluster, for reasons
 worth recording. Spock's `tests/regress` builds the thing it tests: `init.sql`
@@ -1363,8 +1367,8 @@ So the cases here are this tool's own, and they ask the opposite question:
 given a cluster that is already cross-wired and already serving, does it work?
 **Nothing is created, initialised or torn down** — no instance, no node, no
 subscription, no role, no database, no change to `pg_hba`. The only objects
-that appear are a schema of the suite's own (`spock_regress`, `lolor_regress`)
-and what it needs inside, dropped again by the last case.
+that appear are a schema of the suite's own (`spock_regress`, `lolor_regress`,
+`snowflake_regress`) and what it needs inside, dropped again by the last case.
 
 | spock case | asks |
 |---|---|
@@ -1383,6 +1387,18 @@ and what it needs inside, dropped again by the last case.
 | `02_node_identity` | every node's `lolor.node` is distinct and valid; lolor's tables are in a replication set on every node |
 | `03_replication` | a large object created here carries this node's id, lands in lolor's tables not the catalog, and reaches, updates on, and unlinks from every peer — read through each peer's own `lo_get` |
 | `04_cleanup` | any object the suite left is unlinked everywhere and the schema is gone |
+
+| snowflake case | asks |
+|---|---|
+| `01_extension` | snowflake created, `snowflake.node` in 1..1023, an id minted here carries this node's id and the time |
+| `02_node_identity` | every node's `snowflake.node` is distinct and valid, and every peer mints as itself |
+| `03_concurrent_ids` | a thousand rows inserted on every node at once all reach every node, with no id shared |
+| `04_cleanup` | the schema is gone again, everywhere |
+
+Snowflake's own two-node harness (`test/runner.py`) is not used: it quits when
+the cluster's ports are in use, needs the pgEdge CLI, and its cases exit 0 even
+when they fail. A suite that reports no results at all is `FAILED`, whatever it
+exited with.
 
 Three decisions make that work against a live cluster, and they are
 implemented once, in `InTreeSuite`:
@@ -1519,7 +1535,7 @@ Nothing failing is not the same as something passing.
 ---
 spock      v5.0.5     PASSED   23/23 passed
 lolor      v1.2.3     FAILED   1/1 passed, 1 failed
-snowflake  main       SKIPPED  needs the snowflake extension in postgres on n1
+snowflake  in-tree    SKIPPED  needs the snowflake extension in postgres on n1
 ace        main       SKIPPED  needs a running Docker daemon (docker info failed)
 ```
 
@@ -1531,7 +1547,7 @@ This differs per component and changes how a result should be read.
 |---|---|---|
 | spock | `tests/regress/sql` driven with psql | **the deployed cluster**, in scratch databases |
 | lolor | `sql/` + `expected/` via the same | **the deployed cluster** |
-| snowflake | `test/runner.py`, driven by `EDGE_*` | **the deployed cluster**, through a shim |
+| snowflake | cases in `aspects/health_check/suites/snowflake/`, via psql + dblink | **the deployed cluster** |
 | ace | `tests/integration/*.go` via `go test` | **its own containers** |
 
 ### spock: written for a cluster that is already running
@@ -1731,7 +1747,10 @@ they do not.
 
 > **Sequences.** Plain PostgreSQL sequences hand out the same values on every
 > node, so a multi-master cluster generates colliding keys. `sequence-convert`
-> moves them to Snowflake sequences, which embed a node id.
+> moves them to Snowflake sequences, which embed a node id. Without
+> `--sequence` it converts every sequence in `public` that a column default
+> uses. Identity columns are named and left alone: converting one is rejected by
+> the other nodes and stops replication.
 
 ### db — databases, settings, read-only mode
 
@@ -1834,7 +1853,8 @@ Only the first node is seeded; the others receive the data through replication,
 which is a genuine end-to-end test that replication works. `pgbench_history` has
 no primary key of its own, so a primary key is added after initialisation —
 without it a pgbench run against a multi-master cluster diverges and the cause
-is very hard to see.
+is very hard to see. Only the workload's own tables are added to the `default`
+replication set; other tables in `public` are left as they are.
 
 `CREATE INDEX CONCURRENTLY` cannot run in a transaction, so Spock cannot
 replicate it; `concurrent-index` issues it on every node directly.
@@ -1873,9 +1893,15 @@ Row counts:
 
 A full-table hash would be simpler but can only answer "same or not" — it cannot
 tell you which rows, which is the answer you actually need. The drill-down
-lists at most 5000 rows per differing bucket; a bucket past that is reported
-as capped, with the `--buckets` value to rerun with, rather than passed off
-as the whole list.
+takes two more scans per node however many buckets differ: one splits them into
+groups of about a hundred rows, the next reads the groups that disagree. It
+stops at 100,000 rows read per node and says so when it does, rather than
+passing the list off as complete.
+
+Table names are taken as the catalog has them: `public.Orders` is the table
+`"Orders"`. `diff schema` compares columns (with their full type, default and
+nullability), indexes, constraints and functions, leaving out functions that
+belong to an extension.
 
 `diff repair` resyncs a table through Spock's own `sub_resync_table`, so the copy
 goes over the existing subscription rather than a side channel. It **overwrites**

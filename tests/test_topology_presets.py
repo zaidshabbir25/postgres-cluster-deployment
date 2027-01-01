@@ -85,13 +85,18 @@ def test_the_sandbox_shape_runs_on_this_machine_rather_than_the_inventory():
 @pytest.mark.parametrize("name", [n for n in SHIPPED if "extensions" in n or n == "local-sandbox"])
 def test_an_extensions_shape_actually_selects_every_add_on(name):
     """The name is the only thing distinguishing it from the plain shape, so
-    an add-on missing from the list makes the name a lie."""
+    an add-on missing from the list makes the name a lie.
+
+    Scoped to the pgEdge add-ons: upstream extensions such as postgis pull
+    heavy external build dependencies (GEOS/PROJ/GDAL) and are opt-in, not part
+    of a ready-made shape — least of all the local sandbox."""
     from aspects import pg_extensions
 
     definition = presets.get(name)
     selected = pg_extensions.parse(definition["pg_extensions"],
                                    default_mode=definition["deploy_mode"])
-    assert {entry["name"] for entry in selected} == set(pg_extensions.CATALOG)
+    pgedge_addons = {k for k, spec in pg_extensions.CATALOG.items() if spec.pgedge}
+    assert {entry["name"] for entry in selected} == pgedge_addons
 
 
 def test_the_source_shape_builds_its_add_ons_rather_than_packaging_them():

@@ -27,7 +27,12 @@ from aspects.health_check.runner import PgRegressSuite
 
 class SpockUpstreamSuite(PgRegressSuite):
     name = "spock-upstream"
-    repo = "https://github.com/pgEdge/spock.git"
+
+    @property
+    def repo(self):
+        from aspects import repositories
+        return repositories.repo_for("spock")
+
     scope = ("a scratch instance on the host, with the Spock library the "
              "nodes run")
 

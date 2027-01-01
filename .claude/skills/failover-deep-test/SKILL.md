@@ -6,7 +6,9 @@ description: |
   primary case), the built-in failover suite, failover under load, the
   promoted standby serving the mesh, the old leader rejoining, the
   switchover guard, two failovers in a row, a postmaster crash, loss of the
-  standby under synchronous replication, and a full restore. Use when asked
+  standby under synchronous replication, logical slot failover (the native
+  PG17+/18 synced/failover slot verification and the Spock worker path), and
+  a full restore. Use when asked
   to test, exercise, stress or find bugs in failover, switchover, standbys,
   slot copies or HA on the running cluster or "my cluster". Disruptive: it
   stops Patroni, kills a postmaster and promotes the standby. Do not use on
@@ -92,6 +94,24 @@ Activate the virtualenv first (`source venv/bin/activate`).
   `SELECT * FROM spock.node_interface`; `SELECT * FROM pg_stat_replication`.
   Shell on the subject's host: `patronictl -c /etc/patroni/<node>.yml list`
   and `show-config`.
+- Logical slot failover (scenario 10), the native PostgreSQL 17+/18 path.
+  On the standby: `SELECT slot_name, synced, failover, invalidation_reason,
+  active, temporary FROM pg_replication_slots WHERE plugin = 'spock_output'
+  AND NOT temporary` — every `spk_*` logical slot should read `synced = true`,
+  `failover = true`, `invalidation_reason` NULL. On the subject (provider):
+  `SELECT slot_name, failover FROM pg_replication_slots WHERE plugin =
+  'spock_output'` — `failover` true for every slot (Spock 6.0.0 sets it at
+  creation; on an upgraded 5.x cluster it may need `ALTER EXTENSION spock
+  UPDATE` then `SELECT spock.slot_enable_failover()` on the provider — note,
+  do not run, unless the slots lack the flag). The sync worker:
+  `SELECT pid, state FROM pg_stat_activity WHERE backend_type = 'slotsync
+  worker'` (native, PG17+, runs on the standby) or `... WHERE application_name
+  = 'spock_failover_slots worker'` (Spock's own worker, PG15-17; it also shows
+  idle on primaries, so it only proves registration). GUCs that decide the
+  path: `sync_replication_slots` (standby, must be `on` for native),
+  `hot_standby_feedback` (standby, `on`), `primary_slot_name` (standby),
+  `synchronized_standby_slots` (primary) — read them with `db guc-show` /
+  `node command 'SHOW ...'`.
 
 Practical: `spock.sub_disable(name, true)` cannot run inside a transaction
 block, so one statement per `node command`. Anything that may take more
@@ -149,10 +169,39 @@ than a short report.
    peer-to-subject replication stalls; without it, nothing blocks. Start
    the standby again, the blocked write completes, the slot copy returns.
    Keep the standby down under two minutes.
-10. **Logs.** `service logs --component postgres` and `--component patroni`
+10. **Logical slot failover (native PG17+/18 sync).** Separate from the
+    `spk_*` permanent-slot copies scenario 2 checks: those are Spock's own
+    copy of the provider slots onto the standby's data directory; this is
+    PostgreSQL's native logical-slot synchronization, which copies a slot
+    flagged `failover = true` to the standby and marks it `synced = true`.
+    First decide which path is in play from the subject's PostgreSQL major and
+    `sync_replication_slots`: PG18+ requires native (`sync_replication_slots
+    = on`, or nothing syncs); PG17 uses native when that GUC is on, else
+    Spock's `spock_failover_slots` worker; PG15/16 use the Spock worker only.
+    Record the path, then verify it: on the standby every `spk_*`
+    `spock_output` slot reads `synced = true`, `failover = true`,
+    `invalidation_reason` NULL (the provider-side query confirms `failover` is
+    set at the source); the right sync worker is present
+    (`backend_type = 'slotsync worker'` for native, `application_name =
+    'spock_failover_slots worker'` for the Spock worker). If `failover` is
+    false on the provider slots, that is the finding — on Spock 6 they should
+    be set at creation; on an upgraded cluster say whether the upgrade step
+    ran. Then tie it to a real promotion: after the scenario 4 or 5 failover,
+    confirm the promoted node did not freeze logical replication to the
+    subscribers — the doc's hazard is a leftover `synchronized_standby_slots`
+    on the promoted node, whose walsenders then block until
+    `wal_sender_timeout`; check `node command 'SHOW synchronized_standby_slots'`
+    on the promoted node and that `spock.sub_show_status` on the peers reads
+    replicating. In the postgres log, `could not synchronize replication slot`
+    (native sync still waiting) and `replication slot synchronization requires
+    "dbname"` (a `primary_conninfo` without `dbname`) are the two messages to
+    grep for. If this cluster is PG16 or older, the native path does not
+    exist: record it NOT RUN with that reason and verify only the Spock
+    worker and the `spk_*` copies.
+11. **Logs.** `service logs --component postgres` and `--component patroni`
     on the standby and the subject around each promotion. List every
     ERROR, FATAL and PANIC and say whether it is expected.
-11. **Restore and verify.** Subject leads, standby streams, every
+12. **Restore and verify.** Subject leads, standby streams, every
     subscription replicating, lag near zero, diff all clean, `spk_*` copies
     on the standby, test schema and pgbench removed on every node, the
     status script exits zero. Anything you could not restore goes at the

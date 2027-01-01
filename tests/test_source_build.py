@@ -392,3 +392,47 @@ def test_build_host_opens_the_log_first_and_copies_it_home_last(
     assert details["build_log"] == str(tmp_path / "local-build.log")
     assert "==== make PostgreSQL ====" in (tmp_path / "local-build.log").read_text()
     assert logger.said("compile output goes to")
+
+
+# ---------------------------------------------------------------------------
+# reading the Spock already installed in a prefix
+# ---------------------------------------------------------------------------
+
+
+def test_installed_spock_version_reads_the_control_files_default_version():
+    """Before a node's server runs, pg_extension is unavailable; the version is
+    read from <sharedir>/extension/spock.control, the same value the server
+    would load — and it reflects the SPOCK_VERSION the source compiled in."""
+    executor = FakeExecutor(replies={
+        "pg_config --sharedir": (True, "/opt/pgedge/pg17/share\n"),
+        "default_version": (True,
+                            "# spock\ndefault_version = '5.1.0'\nmodule = spock\n"),
+    })
+
+    assert sb.installed_spock_version(executor, "/opt/pgedge/pg17/bin") == "5.1.0"
+    # It looked in the right prefix's control file.
+    assert any("/opt/pgedge/pg17/share/extension/spock.control" in c
+               for c in executor.commands)
+
+
+def test_installed_spock_version_is_empty_when_spock_is_not_installed():
+    executor = FakeExecutor(replies={
+        "pg_config --sharedir": (True, "/opt/pgedge/pg17/share\n"),
+        "default_version": (False, ""),   # no control file -> grep finds nothing
+    })
+
+    assert sb.installed_spock_version(executor, "/opt/pgedge/pg17/bin") == ""
+
+
+def test_installed_spock_version_is_empty_when_the_prefix_has_no_pg_config():
+    executor = FakeExecutor(replies={"pg_config --sharedir": (False, "")})
+
+    assert sb.installed_spock_version(executor, "/nowhere/bin") == ""
+
+
+def test_spock_major_label_maps_a_version_to_its_spockNN_family():
+    assert sb.spock_major_label("5.1.0") == "50"
+    assert sb.spock_major_label("5.0.15") == "50"
+    assert sb.spock_major_label("6.0.0") == "60"
+    assert sb.spock_major_label("") == ""
+    assert sb.spock_major_label(None) == ""

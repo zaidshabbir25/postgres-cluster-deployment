@@ -60,7 +60,7 @@ def ready(**extra):
 def test_every_component_is_known():
     assert regression.known_components() == [
         "ace", "ace-integration", "failover", "lolor", "lolor-upstream",
-        "snowflake", "spock", "spock-upstream"]
+        "snowflake", "snowflake-upstream", "spock", "spock-upstream"]
 
 
 def test_all_means_everything_but_the_by_name_only_suites():
@@ -68,8 +68,8 @@ def test_all_means_everything_but_the_by_name_only_suites():
     included it would spend most of an hour proving nothing about the cluster
     — and report it beside results that do."""
     assert regression.default_components() == [
-        "ace", "lolor", "lolor-upstream", "snowflake", "spock",
-        "spock-upstream"]
+        "ace", "lolor", "lolor-upstream", "snowflake", "snowflake-upstream",
+        "spock", "spock-upstream"]
     assert "ace-integration" in regression.known_components()
     assert "failover" in regression.known_components()
 
@@ -80,6 +80,8 @@ def test_a_component_name_runs_both_the_cluster_check_and_upstream():
     fetched fresh at the branch the cluster came from."""
     assert regression.parse_components("spock") == ["spock", "spock-upstream"]
     assert regression.parse_components("lolor") == ["lolor", "lolor-upstream"]
+    assert regression.parse_components("snowflake") == [
+        "snowflake", "snowflake-upstream"]
 
 
 def test_either_half_can_be_asked_for_alone():
@@ -90,7 +92,7 @@ def test_either_half_can_be_asked_for_alone():
 
 def test_upstream_means_every_upstream_suite():
     assert regression.parse_components("upstream") == \
-        ["lolor-upstream", "spock-upstream"]
+        ["lolor-upstream", "snowflake-upstream", "spock-upstream"]
 
 
 def test_the_component_list_is_read_in_the_order_it_was_given():
@@ -133,12 +135,12 @@ def test_spock_reports_that_its_cases_are_not_fetched():
 
 
 def test_an_extensions_tests_follow_the_ref_it_was_built_from():
-    """snowflake is still fetched from upstream, so its harness has to match
+    """snowflake-upstream is fetched, so its cases have to match
     the build: a newer suite tests behaviour the installed extension lacks."""
     plan = plan_with(pg_extensions=pg_extensions.parse(
         "pgedge-snowflake:source@v2.0.1"))
 
-    assert health_check.ref_for(plan, "snowflake") == "v2.0.1"
+    assert health_check.ref_for(plan, "snowflake-upstream") == "v2.0.1"
 
 
 def test_spock_upstream_follows_the_branch_the_cluster_came_from():
@@ -170,6 +172,7 @@ def test_in_tree_and_installed_checks_have_no_ref_to_follow():
 
     assert health_check.ref_for(plan, "lolor") == "in-tree"
     assert health_check.ref_for(plan, "spock") == "in-tree"
+    assert health_check.ref_for(plan, "snowflake") == "in-tree"
     assert health_check.ref_for(plan, "failover") == "in-tree"
     assert health_check.ref_for(plan, "ace") == "installed"
 
@@ -177,7 +180,7 @@ def test_in_tree_and_installed_checks_have_no_ref_to_follow():
 def test_a_packaged_extension_falls_back_to_the_default_branch():
     plan = plan_with(pg_extensions=pg_extensions.parse("pgedge-snowflake"))
 
-    assert health_check.ref_for(plan, "snowflake") == \
+    assert health_check.ref_for(plan, "snowflake-upstream") == \
         pg_extensions.CATALOG["snowflake"].default_ref
 
 
@@ -203,10 +206,12 @@ def spock_sql_files():
 def in_tree_suites():
     """Every suite whose cases ship with this tool, with its schema."""
     from aspects.health_check import lolor as lolor_suite
+    from aspects.health_check import snowflake as snowflake_suite
     from aspects.health_check import spock as spock_suite
 
     return [(spock_suite.SpockSuite, spock_suite.SCHEMA),
-            (lolor_suite.LolorSuite, lolor_suite.SCHEMA)]
+            (lolor_suite.LolorSuite, lolor_suite.SCHEMA),
+            (snowflake_suite.SnowflakeSuite, snowflake_suite.SCHEMA)]
 
 
 # ---------------------------------------------------------------------------
@@ -458,40 +463,85 @@ def test_the_per_case_timeout_can_be_raised_for_a_slow_host():
 
 
 # ---------------------------------------------------------------------------
-# snowflake: the harness expects a different layout
+# snowflake: its own cases, not upstream's harness
 # ---------------------------------------------------------------------------
 
 
-def test_snowflake_gets_a_shim_for_the_path_it_builds_itself():
-    """runner.py takes everything else from EDGE_* variables, but builds the
-    psql path as $EDGE_CLUSTER_DIR/n1/pgedge/$EDGE_COMPONENT/bin/psql."""
+def test_snowflake_runs_its_cases_against_the_mesh_and_fetches_nothing():
+    """Upstream's runner.py quits when the cluster's ports are in use, and its
+    exit status was lost: the check said PASSED and had run nothing."""
     plan = plan_with()
-    executor = ready(**{"runner.py": (True, "PASS test_one\nPASS test_two")})
+    executor = ready(**{"diff -u": (True, "")})
 
     result = regression.suite_for("snowflake").run(executor, plan,
-                                                   plan.node("n1"), "main")
+                                                   plan.node("n1"), "in-tree")
 
     assert result.status == regression.PASSED
-    assert executor.ran("ln -sfn /usr/pgsql-17/bin "
-                        "/opt/pgedge/regression/snowflake/cluster/n1/pgedge/pg17/bin")
-    command = next(c for c in executor.commands if "runner.py" in c)
-    assert "EDGE_CLUSTER_DIR=/opt/pgedge/regression/snowflake/cluster" in command
-    assert "EDGE_START_PORT=5432" in command
+    assert result.tests == {"total": 4, "passed": 4, "failed": 0}
+    assert not executor.ran("runner.py") and not executor.ran("git clone")
 
 
-def test_snowflake_says_so_when_the_second_node_is_not_on_the_next_port():
-    """The harness takes n2's port as n1's + 1; where it is not, the run would
-    quietly test one node twice."""
-    plan = plan_with(ports=(5432, 6000))
-    executor = ready(**{"runner.py": (True, "PASS one")})
-    log = RecordingLogger()
+def test_a_snowflake_case_that_differs_fails_the_check():
+    plan = plan_with()
+    executor = ready(**{"diff -u": (False, "")})
 
     result = regression.suite_for("snowflake").run(executor, plan,
-                                                   plan.node("n1"), "main",
-                                                   run_logger=log)
+                                                   plan.node("n1"), "in-tree")
 
-    assert "port + 1" in result.output
-    assert log.said("port + 1")
+    assert result.status == regression.FAILED
+    assert result.tests["passed"] == 0
+
+
+def test_the_snowflake_cases_insert_on_every_node_at_once():
+    """Pins the shape: ids from different nodes have to meet in one table."""
+    from aspects.health_check import snowflake as snowflake_suite
+
+    joined = "\n".join(path.read_text() for path in
+                       sorted(snowflake_suite.SQL_DIR.glob("*.sql")))
+
+    assert "DEFAULT snowflake.nextval()" in joined
+    assert "dblink_send_query(" in joined, "peers insert in the background"
+    assert "count(DISTINCT snowflake.get_node(id))" in joined
+    assert "DROP SCHEMA IF EXISTS snowflake_regress CASCADE" in joined
+
+
+def test_snowflake_upstream_never_runs_against_a_cluster_node():
+    """snowflake's Makefile does not ask for a scratch instance as lolor's
+    does, so installcheck would use whichever server answers."""
+    plan = plan_with()
+    executor = upstream_ready(**{
+        "make installcheck": (True, "# All 3 tests passed.")})
+
+    result = regression.suite_for("snowflake-upstream").run(
+        executor, plan, plan.node("n1"), "main")
+
+    assert result.status == regression.PASSED, result.detail
+    make = next(c for c in executor.commands if "make installcheck" in c)
+    assert "EXTRA_REGRESS_OPTS=--temp-instance=" in make
+    assert "PGHOST" not in make and "PGPORT" not in make
+
+
+@pytest.mark.parametrize("component", ["snowflake-upstream", "lolor-upstream",
+                                       "spock-upstream", "ace-integration"])
+def test_exiting_zero_without_a_single_result_is_not_a_pass(component):
+    plan = plan_with()
+    executor = upstream_ready(**{
+        "make installcheck": (True, "nothing to do"),
+        "make regresscheck": (True, "nothing to do"),
+        "go test": (True, "nothing to do")})
+
+    result = regression.suite_for(component).run(executor, plan,
+                                                 plan.node("n1"), "main")
+
+    assert result.status == regression.FAILED
+    assert "no test results reported" in result.detail
+
+
+def test_no_suite_hides_its_exit_status_behind_a_pipe():
+    from pathlib import Path
+
+    for path in Path(regression.__file__).parent.glob("*.py"):
+        assert "| tee" not in path.read_text(), path.name
 
 
 def test_snowflake_needs_two_spock_nodes():

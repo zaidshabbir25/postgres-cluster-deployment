@@ -32,7 +32,8 @@ differ:
 So the id is assigned per Spock node, and a standby deliberately inherits its
 leader's: a physical replica is a byte-for-byte copy, and when Patroni promotes
 it, it has to keep generating ids as the node it replaced rather than as a new
-one.
+one. Under Patroni that means the id lives in the scope's DCS configuration,
+which every member renders; ALTER SYSTEM would reach the leader alone.
 
 lolor must be in shared_preload_libraries — it refuses to be loaded on demand —
 so selecting it costs one restart of every server. snowflake does not.
@@ -40,6 +41,7 @@ so selecting it costs one restart of every server. snowflake does not.
 
 import re
 import shlex
+import time
 from dataclasses import dataclass
 
 from aspects import package_management, pg_server_management, platform_detect
@@ -80,6 +82,26 @@ class ExtensionSpec:
     binary: str = ""               # for a tool: the file it produces
     module: str = ""               # shared library defining the GUC; default: name
     preload: bool = False          # must be in shared_preload_libraries
+    # True for a pgEdge product (named pgedge-<name>); False for an upstream one
+    # such as PostGIS, which carries no pgedge- prefix and whose package names
+    # the two families spell their own way (see package_templates).
+    pgedge: bool = True
+    # How a source build is driven. "pgxs" is the pgEdge extensions' plain
+    # `make USE_PGXS=1`; "autotools" is PostGIS's ./autogen && ./configure &&
+    # make, which has external dependencies (see build_deps).
+    build_style: str = "pgxs"
+    # Package name per family for a non-pgEdge extension, as ((family, template),
+    # ...). Templates may use {major}, {series} and {series_compact}. Empty
+    # falls back to the pgedge- scheme in package().
+    package_templates: tuple = ()
+    # Extra OS packages a source build needs, per family, as ((family, (pkg,
+    # ...)), ...). PostGIS links GEOS/PROJ/GDAL; the pgEdge extensions need
+    # nothing beyond the PostgreSQL toolchain.
+    build_deps: tuple = ()
+    # When set (e.g. "3.6"), the extension is pinned to that minor series: a
+    # source build takes the newest in-series tag and refuses a ref outside it,
+    # and the package name carries the series. Empty means unpinned.
+    version_series: str = ""
     # Session GUCs to SET before CREATE EXTENSION, in the same session. For
     # lolor, allow_other_sessions: it refuses to be created while other
     # sessions are connected to the database (Patroni keeps some open), and
@@ -110,6 +132,16 @@ class ExtensionSpec:
         """
         if self.package_name:
             return self.package_name
+        templates = dict(self.package_templates)
+        if templates:
+            template = templates.get(family) or templates.get(
+                "rhel" if family == "rhel" else "deb")
+            if template:
+                return template.format(
+                    major=pg_major,
+                    series=self.version_series,
+                    series_compact=self.version_series.replace(".", ""),
+                )
         if family == "rhel":
             return f"pgedge-{self.name}_{pg_major}"
         return f"pgedge-postgresql-{pg_major}-{self.name}"
@@ -152,6 +184,39 @@ CATALOG = {
                 "the differences; a command-line tool, not an in-database "
                 "extension",
     ),
+    "postgis": ExtensionSpec(
+        name="postgis",
+        repo="https://github.com/postgis/postgis.git",
+        # Upstream PostGIS, pinned to the 3.6 series: a source build takes the
+        # newest 3.6.x tag, a package install asks for the 3.6 package.
+        pgedge=False,
+        version_series="3.6",
+        build_style="autotools",
+        # Neither family names it the pgedge- way. RHEL/PGDG: postgis36_17;
+        # Debian/PGDG: postgresql-17-postgis-3 (the 3.x series package).
+        package_templates=(
+            ("rhel", "postgis{series_compact}_{major}"),
+            ("deb", "postgresql-{major}-postgis-3"),
+        ),
+        # PostGIS's ./autogen.sh regenerates configure, so it needs the
+        # autotools (libtool provides libtoolize); configure then needs GEOS,
+        # PROJ and GDAL and parses XML, JSON and protobuf, found through
+        # pkg-config. These sit on top of the C toolchain a source-built
+        # cluster already has.
+        build_deps=(
+            ("rhel", ("libtool", "autoconf", "automake", "pkgconfig",
+                      "geos-devel", "proj-devel", "gdal-devel",
+                      "libxml2-devel", "json-c-devel", "protobuf-c-devel",
+                      "protobuf-c-compiler")),
+            ("deb", ("libtool", "autoconf", "automake", "pkg-config",
+                     "libgeos-dev", "libproj-dev", "libgdal-dev",
+                     "libxml2-dev", "libjson-c-dev", "libprotobuf-c-dev",
+                     "protobuf-c-compiler")),
+        ),
+        min_pg_major=12,
+        summary="spatial types, indexes and functions built on GEOS, PROJ "
+                "and GDAL — pinned to the 3.6 series",
+    ),
 }
 
 # What people type. The package is called pgedge-lolor; the extension is lolor.
@@ -162,8 +227,15 @@ for _key in CATALOG:
     ALIASES[f"pgedge_{_key}"] = _key
 
 
+def display_name(key):
+    """How a selection is written back: pgedge-<name> for a pgEdge product, the
+    bare name for an upstream one such as postgis."""
+    spec = CATALOG[key]
+    return key if not spec.pgedge else f"pgedge-{key}"
+
+
 def known_names():
-    return sorted(f"pgedge-{name}" for name in CATALOG)
+    return sorted(display_name(name) for name in CATALOG)
 
 
 def canonical(name):
@@ -239,9 +311,15 @@ def parse(value, default_mode=MODE_PACKAGES):
         if key in seen:
             raise ValueError(f"{match.group('name')} is listed twice")
         seen.add(key)
-        selections.append({"name": key, "mode": mode,
-                           "ref": ref or (CATALOG[key].default_ref
-                                          if mode == MODE_SOURCE else "")})
+        spec = CATALOG[key]
+        if mode == MODE_SOURCE:
+            # A series-pinned extension (postgis) has no fixed default ref: the
+            # newest in-series tag is resolved at build time, so leave it empty
+            # unless one was given explicitly.
+            default = "" if spec.version_series else spec.default_ref
+        else:
+            default = ""
+        selections.append({"name": key, "mode": mode, "ref": ref or default})
     return selections
 
 
@@ -251,7 +329,7 @@ def unparse(selections):
         return "none"
     parts = []
     for item in selections:
-        text = f"pgedge-{item['name']}:{item['mode']}"
+        text = f"{display_name(item['name'])}:{item['mode']}"
         if item["mode"] == MODE_SOURCE and item.get("ref"):
             text += f"@{item['ref']}"
         parts.append(text)
@@ -260,13 +338,23 @@ def unparse(selections):
 
 def describe(selections):
     """One line per selection, for a plan preview or a report."""
+    from aspects import repositories
     lines = []
     for item in selections:
         spec = CATALOG[item["name"]]
         if item["mode"] == MODE_SOURCE:
-            origin = f"built from {spec.repo.rsplit('/', 1)[-1]}@{item['ref']}"
-        else:
+            repo = repositories.repo_for(spec.name)
+            where = repo.rsplit('/', 1)[-1]
+            if item.get("ref"):
+                origin = f"built from {where}@{item['ref']}"
+            elif spec.version_series:
+                origin = f"built from {where}@latest {spec.version_series}.x tag"
+            else:
+                origin = f"built from {where}@{spec.default_ref}"
+        elif spec.pgedge:
             origin = "from the pgEdge packages"
+        else:
+            origin = "from the OS / PGDG packages"
         lines.append(f"{spec.name}: {origin} — {spec.summary}")
     return lines
 
@@ -343,18 +431,88 @@ def replicated_tables_in(executor, plan, node, schema):
         return 0
 
 
-def required_before_join(executor, plan, source, selections=None):
+#: The Spock version at which zodan started requiring lolor to be created on a
+#: joiner *before* the join, rather than refusing a joiner that already carries
+#: it. (major, minor) tuple; see required_before_join.
+_LOLOR_BEFORE_JOIN_FROM = (5, 1)
+
+
+def _version_pair(text):
+    """(major, minor) from a version string like '5.1.0', or None."""
+    match = re.match(r"\s*(\d+)\.(\d+)", str(text or ""))
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)))
+
+
+def _before_join_requires_lolor(joiner_executor, plan, joiner):
+    """Whether the joining node's zodan wants lolor created before it joins.
+
+    Decided from the *joining* node's live Spock version, not the source's:
+    `spock.add_node` runs on the new node, so it is the new node's copy of
+    zodan's `verify_node_prerequisites` that enforces the rule. In a
+    mixed-version add (source 5.0.15, joiner 5.1.0) the two disagree, and the
+    joiner wins. Falls back to the spock_major label only when the joiner's
+    live version cannot be read (before the join it always can -- spock is
+    created on the joiner first).
+    """
+    from aspects import spock_management
+    try:
+        live = spock_management.spock_version(joiner_executor, plan, joiner)
+    except Exception:
+        live = None
+    pair = _version_pair(live)
+    if pair is not None:
+        return pair >= _LOLOR_BEFORE_JOIN_FROM
+    # Live version unreadable: fall back to the coarse label. 60+ means main,
+    # which wants lolor before; a 50 label we cannot refine defaults to the
+    # historical 5.0.x behaviour (nothing before the join).
+    try:
+        major = int(str(plan.spock_major))
+    except (TypeError, ValueError):
+        major = 0
+    return major >= 60
+
+
+def required_before_join(source_executor, plan, source,
+                         joiner_executor=None, joiner=None, selections=None):
     """Selections that have to be created on a joiner before it can join.
 
-    Decided from the source, not from the plan: what matters is whether the
-    source is replicating those tables, which is exactly what zodan looks at.
+    Two nodes decide this, and they can run different Spock minors:
+
+    * **Which direction** -- read from the *joining* node (`joiner`), because
+      `spock.add_node` runs on the new node and it is the new node's copy of
+      zodan's `verify_node_prerequisites` that enforces the rule. zodan's check
+      reversed between Spock minors (not the coarse spock_major label): Spock
+      5.0.x's zodan *refuses* a joiner whose database already carries lolor
+      ("Database ... has the lolor extension installed or remaining lolor
+      data"), so there lolor is created only *after* the cross-wire, exactly as
+      a fresh deployment does (see deploy_cluster.py and CLAUDE.md). Spock
+      5.1.0 reversed it: its structure synchronization can no longer create
+      lolor, so zodan now *requires* CREATE EXTENSION lolor on the new node
+      *before* the join ("This version of lolor cannot be created by the
+      structure synchronization. Please run CREATE EXTENSION lolor on the new
+      node first."). spock60/main wants it that way too.
+
+    * **Whether lolor is relevant at all** -- read from the *source*, because
+      what matters is whether the source is replicating lolor's tables, which
+      is what zodan looks at on the other side.
+
+    So a mixed-version add of a 5.1.0 joiner onto a 5.0.15 source still creates
+    lolor before the join (the joiner's zodan demands it), even though the
+    source alone would have said "after". `joiner`/`joiner_executor` default to
+    the source for a uniform cluster, where the two versions are the same.
     """
+    if joiner is None:
+        joiner, joiner_executor = source, source_executor
+    if not _before_join_requires_lolor(joiner_executor, plan, joiner):
+        return []
     selections = selections if selections is not None else selections_of(plan)
     known = {item["name"]: item for item in selections}
     needed = []
     for name in JOIN_REQUIRES:
         spec = CATALOG.get(name)
-        if spec is None or not is_created(executor, plan, source, spec):
+        if spec is None or not is_created(source_executor, plan, source, spec):
             continue
         # Replicating its tables makes it mandatory; merely having it installed
         # makes it worth matching, and zodan allows that as long as the
@@ -464,6 +622,8 @@ def install_packages(executor, family, selections, pg_major, node=None,
 
 def checkout(executor, spec, ref, node=None):
     """Clone one extension at a branch or tag. Returns (dir, revision)."""
+    from aspects import repositories
+    repo = repositories.repo_for(spec.name)
     target = f"{BUILD_ROOT}/{spec.name}"
     executor.run(f"mkdir -p {BUILD_ROOT}", node=node)
     # rm and clone as one command: a transport drop retries the whole thing,
@@ -472,7 +632,7 @@ def checkout(executor, spec, ref, node=None):
     executor.run_detached(
         f"rm -rf {shlex.quote(target)} && "
         f"git clone --branch {shlex.quote(ref)} --depth 1 "
-        f"{spec.repo} {shlex.quote(target)}",
+        f"{shlex.quote(repo)} {shlex.quote(target)}",
         node=node, message=f"clone {spec.name}@{ref}", timeout=900,
     )
     _, revision = executor.try_run(
@@ -495,6 +655,9 @@ def build(executor, spec, ref, bin_dir, node=None, jobs=None, arch=""):
     if spec.is_tool:
         details.update(_build_tool(executor, spec, source_dir, node=node,
                                    arch=arch))
+    elif spec.build_style == "autotools":
+        details.update(_build_autotools(executor, spec, source_dir, bin_dir,
+                                        node=node, jobs=jobs))
     else:
         details.update(_build_pgxs(executor, spec, source_dir, bin_dir,
                                    node=node, jobs=jobs))
@@ -531,6 +694,121 @@ def _build_pgxs(executor, spec, source_dir, bin_dir, node=None, jobs=None):
             f"nothing for CREATE EXTENSION {spec.name} to load"
         )
     return {"control": control}
+
+
+def _build_autotools(executor, spec, source_dir, bin_dir, node=None, jobs=None):
+    """What PostGIS documents: generate configure, point it at this cluster's
+    pg_config, then make and make install.
+
+    Heavier than PGXS and with real external dependencies (GEOS, PROJ, GDAL),
+    which build_on_host installs before this runs. The control-file check is the
+    same as the PGXS path: a build that installs no <name>.control has produced
+    nothing CREATE EXTENSION can find.
+    """
+    jobs_flag = f"-j{jobs}" if jobs else "-j$(nproc)"
+    env = f"PATH={shlex.quote(bin_dir)}:$PATH"
+
+    executor.run_detached(
+        f"cd {shlex.quote(source_dir)} && {env} ./autogen.sh",
+        node=node, message=f"autogen {spec.name}", timeout=600,
+    )
+    executor.run_detached(
+        f"cd {shlex.quote(source_dir)} && {env} ./configure "
+        f"--with-pgconfig={shlex.quote(bin_dir)}/pg_config",
+        node=node, message=f"configure {spec.name}", timeout=1800,
+    )
+    executor.run_detached(
+        f"cd {shlex.quote(source_dir)} && {env} make {jobs_flag}",
+        node=node, message=f"make {spec.name}", timeout=3600,
+    )
+    executor.run_detached(
+        f"cd {shlex.quote(source_dir)} && {env} make install",
+        node=node, message=f"make install {spec.name}", timeout=1200,
+    )
+
+    ok, share_dir = executor.try_run(
+        f"{shlex.quote(bin_dir)}/pg_config --sharedir", node=node
+    )
+    control = f"{share_dir.strip()}/extension/{spec.name}.control"
+    found, _ = executor.try_run(f"test -f {shlex.quote(control)}", node=node)
+    if ok and not found:
+        raise RuntimeError(
+            f"{spec.name} built but {control} is missing after make install — "
+            f"nothing for CREATE EXTENSION {spec.name} to load"
+        )
+    return {"control": control}
+
+
+def _in_series(version, series):
+    """Is `version` within the `series` minor line? '3.6.1' is in '3.6'; '3.60.0'
+    and '3.5.0' are not."""
+    version = str(version or "")
+    series = str(series or "")
+    return version == series or version.startswith(series + ".")
+
+
+def latest_series_tag(executor, repo, series, node=None):
+    """The newest stable release tag within `series` on a git remote, or ''.
+
+    Pre-releases (alpha/beta/rc) are skipped so a cluster never silently builds
+    an 3.6.0rc1 when 3.6.0 exists. Tags outside the series are ignored.
+    """
+    from aspects import component_updates as cu
+
+    ok, output = executor.try_run(
+        f"git ls-remote --tags --refs {shlex.quote(repo)} 2>/dev/null",
+        node=node, timeout=120,
+    )
+    if not ok:
+        return ""
+    best_tag, best_version = "", ""
+    for raw in output.splitlines():
+        match = re.search(r"refs/tags/(\S+)", raw)
+        if not match:
+            continue
+        tag = match.group(1)
+        version = cu._version_from(tag)
+        if not version or not _in_series(version, series):
+            continue
+        if re.search(r"(alpha|beta|rc)", tag, re.IGNORECASE):
+            continue
+        if not best_version or cu.is_newer(version, best_version):
+            best_tag, best_version = tag, version
+    return best_tag
+
+
+def resolve_source_ref(executor, spec, ref, node=None):
+    """The git ref a source build should check out.
+
+    For an unpinned extension this is just the ref the plan carries (or the
+    spec's default branch). For a series-pinned one (postgis), an explicit ref
+    must be inside the series, and an absent one resolves to the newest
+    in-series tag upstream.
+    """
+    if not spec.version_series:
+        return ref or spec.default_ref
+
+    from aspects import component_updates as cu, repositories
+
+    if ref:
+        version = cu._version_from(ref)
+        if version and not _in_series(version, spec.version_series):
+            raise ValueError(
+                f"{spec.name} is pinned to the {spec.version_series}.x series; "
+                f"{ref!r} is outside it"
+            )
+        return ref
+
+    tag = latest_series_tag(
+        executor, repositories.repo_for(spec.name), spec.version_series,
+        node=node,
+    )
+    if not tag:
+        raise RuntimeError(
+            f"no {spec.version_series}.x release tag found upstream for "
+            f"{spec.name} — cannot choose a version to build"
+        )
+    return tag
 
 
 def go_requirement(executor, source_dir, node=None):
@@ -637,9 +915,29 @@ def _go_number(version):
     return tuple(int(p) for p in parts) + (0,) * (3 - len(parts))
 
 
-def build_on_host(executor, plan, host, selections, run_logger=None):
-    """Build every source-mode extension on one host. Returns details."""
+def _build_deps_for(spec, family):
+    """The extra OS packages this extension's source build needs on `family`."""
+    for fam, pkgs in spec.build_deps:
+        if fam == family:
+            return pkgs
+    return ()
+
+
+def build_on_host(executor, plan, host, selections, run_logger=None,
+                  bin_dir=None, pg_major=None):
+    """Build every source-mode extension on one host. Returns details.
+
+    Extensions compile against a specific PostgreSQL prefix. `host.bin_dir` is
+    the cluster's major, which is right for every node in a normal deploy — but
+    a node added on a *different* major (a pg18 node joining a pg16 cluster)
+    must have its extensions built against its own prefix, or its database has
+    none of them and the joining structure sync's CREATE EXTENSION fails.
+    `bin_dir`/`pg_major` override the host's for exactly that case.
+    """
     from aspects import source_build
+
+    target_bin = bin_dir or host.bin_dir
+    target_major = pg_major or plan.pg_major
 
     wanted = [item for item in selections if item["mode"] == MODE_SOURCE]
     if not wanted:
@@ -655,7 +953,7 @@ def build_on_host(executor, plan, host, selections, run_logger=None):
     if needs_pg_headers and plan.deploy_mode != MODE_SOURCE:
         source_build.install_build_dependencies(executor, host.family,
                                                 node=host.name)
-        devel = platform_detect.devel_packages(host.family, plan.pg_major)
+        devel = platform_detect.devel_packages(host.family, target_major)
         package_management.install(executor, host.family, devel,
                                    node=host.name, allow_missing=True)
     elif not needs_pg_headers:
@@ -664,15 +962,43 @@ def build_on_host(executor, plan, host, selections, run_logger=None):
                                    ["git", "curl", "tar"], node=host.name,
                                    allow_missing=True)
 
+    # Per-extension external dependencies (PostGIS needs GEOS/PROJ/GDAL), on top
+    # of whatever the toolchain above provided. These are hard requirements, so
+    # a missing one fails here, loudly, naming the package — rather than ~20
+    # minutes later as an opaque "could not find GEOS" from ./configure. On
+    # RHEL the geo -devel packages live in EPEL and CRB, so the hint points
+    # there, which is the usual cause.
+    for item in wanted:
+        deps = _build_deps_for(CATALOG[item["name"]], host.family)
+        if not deps:
+            continue
+        try:
+            package_management.install(executor, host.family, list(deps),
+                                       node=host.name, allow_missing=False)
+        except RuntimeError as exc:
+            hint = ""
+            if host.family == "rhel":
+                hint = (
+                    "\nThese build dependencies come from EPEL and CRB. Enable "
+                    "them on the host and retry:\n"
+                    "  dnf install -y epel-release\n"
+                    "  dnf config-manager --set-enabled crb"
+                )
+            raise RuntimeError(
+                f"{CATALOG[item['name']].name}: a source build dependency could "
+                f"not be installed.{hint}\n\n{exc}"
+            ) from exc
+
     details = {}
     jobs = (plan.source_build or {}).get("jobs")
     arch = (getattr(host, "platform", None) or {}).get("arch", "")
     for item in wanted:
         spec = CATALOG[item["name"]]
-        ref = item.get("ref") or spec.default_ref
+        ref = resolve_source_ref(executor, spec, item.get("ref") or "",
+                                 node=host.name)
         if run_logger:
             run_logger.info(f"    {host.name}: building {spec.name}@{ref}")
-        details[spec.name] = build(executor, spec, ref, host.bin_dir,
+        details[spec.name] = build(executor, spec, ref, target_bin,
                                    node=host.name, jobs=jobs, arch=arch)
         if run_logger:
             run_logger.info(
@@ -729,10 +1055,11 @@ def create_on_node(executor, plan, node, selections=None, run_logger=None,
     parameter", and creating the extension is not enough either, because
     CREATE EXTENSION does not load the library into the session.
 
-    So: create the extension, then LOAD the library and ALTER SYSTEM in one
-    session, where the second statement can see what the first defined. The
-    value lands in postgresql.auto.conf, which every later backend reads as a
-    custom placeholder whether or not the library is loaded.
+    So the extension is created first, and set_node_identity then stores the
+    value: in the scope's DCS configuration under Patroni, or with LOAD and
+    ALTER SYSTEM in one session without it. Either way it ends up in a
+    configuration file, which every later backend reads as a custom
+    placeholder whether or not the library is loaded.
 
     `strict` is False for a node joining an existing cluster. There, zodan's
     structure sync may already have copied the extension's own tables across
@@ -768,12 +1095,21 @@ def create_on_node(executor, plan, node, selections=None, run_logger=None,
             )
 
         if not is_created(executor, plan, node, spec):
-            # Any session GUC the extension needs set before it is created,
-            # in the same -c so it is the same session: lolor refuses CREATE
-            # EXTENSION while other sessions are connected unless
+            # Every node creates its own extension, so this CREATE EXTENSION
+            # must stay local: shipped to a peer as replicated DDL it runs in
+            # an apply background worker, where lolor refuses with "cannot
+            # create the lolor extension from a background worker" and leaves a
+            # benign but confusing row in spock.exception_log. The extension's
+            # own tables are put in a replication set explicitly afterwards
+            # (replicate_tables), so suppressing DDL replication here costs
+            # nothing. (include_ddl_repset is left as-is.)
+            #
+            # Then any session GUC the extension needs set before it is
+            # created, in the same -c so it is the same session: lolor refuses
+            # CREATE EXTENSION while other sessions are connected unless
             # lolor.allow_other_sessions is on, and on a Patroni cluster the
             # leader always has Patroni's own connections open.
-            prelude = "".join(
+            prelude = "SET spock.enable_ddl_replication = off; " + "".join(
                 f"SET {guc} = {value}; "
                 for guc, value in spec.create_session_gucs
             )
@@ -814,7 +1150,69 @@ def create_on_node(executor, plan, node, selections=None, run_logger=None,
     return created
 
 
+# Patroni applies a DCS change on its next HA loop (loop_wait, 10s by default),
+# so allow a few of them before calling the change lost.
+IDENTITY_TIMEOUT = 45
+IDENTITY_INTERVAL = 2
+
+
 def set_node_identity(executor, plan, node, spec, identity, run_logger=None):
+    """Give this node its identity GUC, where it will survive a failover.
+
+    Under Patroni it is written to the scope's DCS configuration, so the
+    standbys carry it too. ALTER SYSTEM writes postgresql.auto.conf, which is
+    not replicated: a standby built before the extension was created would have
+    no id, and once promoted every snowflake.nextval() on it would fail.
+
+    Without Patroni there are no standbys and no DCS, so it is ALTER SYSTEM.
+    """
+    if plan.uses_patroni:
+        return _set_identity_through_patroni(executor, plan, node, spec,
+                                             identity, run_logger=run_logger)
+    return _set_identity_with_alter_system(executor, plan, node, spec,
+                                           identity, run_logger=run_logger)
+
+
+def _set_identity_through_patroni(executor, plan, node, spec, identity,
+                                  run_logger=None):
+    """Write the GUC to the DCS, then wait until the server reports it.
+
+    The wait matters: callers go on to compare identities across the cluster
+    or to join the node, and an id still in flight reads as no id at all.
+    """
+    # db_operations imports patroni_management, which imports this module.
+    from aspects import db_operations
+
+    ok, detail, _ = db_operations.guc_set(executor, plan, node, spec.guc,
+                                          identity)
+    if not ok:
+        raise RuntimeError(
+            f"{node.name}: could not set {spec.guc} = {identity}: {detail}")
+    if run_logger:
+        run_logger.node(node.name, detail)
+
+    deadline = time.monotonic() + IDENTITY_TIMEOUT
+    while True:
+        reported = (pg_server_management.scalar(
+            executor, node.bin_dir, node.pg_port, plan.db_user,
+            f"SHOW {spec.guc};", dbname=plan.db_name, node=node.name,
+            default="",
+        ) or "").strip()
+        if reported == str(identity):
+            return True
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"{node.name}: {spec.guc} = {identity} is in the DCS for "
+                f"{node.scope}, but the server still reports "
+                f"'{reported or 'nothing'}' after {IDENTITY_TIMEOUT}s. Check "
+                f"that Patroni is running, and that no older value in "
+                f"{node.data_dir}/postgresql.auto.conf overrides it."
+            )
+        time.sleep(IDENTITY_INTERVAL)
+
+
+def _set_identity_with_alter_system(executor, plan, node, spec, identity,
+                                    run_logger=None):
     """LOAD the library, then ALTER SYSTEM its node GUC, in one session.
 
     Falls back to ALTER SYSTEM alone when the LOAD is refused — a packaged
@@ -851,11 +1249,20 @@ def set_node_identity(executor, plan, node, spec, identity, run_logger=None):
 
 
 # Tables lolor creates and Spock must carry, or large objects replicate
-# nowhere — which is the entire reason lolor exists. Both READMEs say to add
+# nowhere — which is the entire reason lolor exists. The third holds the
+# comments of objects migrated from native storage: without it an unlink
+# leaves the comment behind on the peers. Both READMEs say to add
 # them to a replication set by hand; the deployment does it once, after
 # cross-wiring, because a repset only exists from then on.
 REPLICATED_TABLES = {
-    "lolor": ("lolor.pg_largeobject", "lolor.pg_largeobject_metadata"),
+    "lolor": ("lolor.pg_largeobject", "lolor.pg_largeobject_metadata",
+              "lolor.pg_largeobject_description"),
+}
+
+# Tables an older release of the extension does not have. Their absence is
+# not a problem to report.
+ABSENT_IN_OLDER_RELEASES = {
+    "lolor.pg_largeobject_description",     # new in lolor 2.0.0
 }
 
 
@@ -873,6 +1280,14 @@ def replicate_tables(executor, plan, node, selections=None, repset="default",
     added, problems = [], []
     for item in selections:
         for table in REPLICATED_TABLES.get(item["name"], ()):
+            if table in ABSENT_IN_OLDER_RELEASES:
+                exists = pg_server_management.scalar(
+                    executor, node.bin_dir, node.pg_port, plan.db_user,
+                    f"SELECT to_regclass('{table}') IS NOT NULL;",
+                    dbname=plan.db_name, node=node.name, default="",
+                )
+                if exists == "f":
+                    continue
             ok, output = spock_operations.repset_add_table(
                 executor, plan, node, repset, table, sync_data=False
             )

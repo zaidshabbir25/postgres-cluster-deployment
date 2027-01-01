@@ -2,6 +2,11 @@
 -- ZODAN (Zero Downtime Add Node) - Spock Extension
 -- Version: 1.0.0
 -- Required Spock Version: 5.0.9 or later
+-- Mixed versions: the new node must run the same or a newer major.minor than
+--                 every existing node (for example a 5.1.x node joining a
+--                 cluster of 5.0.x nodes, or of 5.0.x and 5.1.x nodes).
+--                 Existing nodes may be mixed; a cluster becomes mixed the
+--                 moment a newer node joins it.
 -- ============================================================================
 -- Adds a new node to the cluster of Spock.
 -- NOTE: Run the add_node procedure on the new node you are adding, not on an existing cluster node.
@@ -76,7 +81,8 @@ $$;
 
 -- ============================================================================
 -- Procedure: check_spock_version_compatibility
--- Purpose: Verify all nodes have the same Spock version before adding a node
+-- Purpose: Verify that every node runs Spock 5.0.9 or later and that the new
+--          node runs the same or a newer major.minor than every existing node
 -- ============================================================================
 CREATE OR REPLACE PROCEDURE spock.check_spock_version_compatibility(
     src_dsn text,
@@ -90,7 +96,8 @@ DECLARE
     node_rec RECORD;
     remotesql text;
     node_version text;
-    version_mismatch boolean := false;
+    version_mismatch boolean := false;   -- any existing node differs in major.minor
+    existing_versions text := NULL;
 BEGIN
     -- Get source node Spock version
     remotesql := 'SELECT extversion FROM pg_extension WHERE extname = ''spock''';
@@ -125,9 +132,13 @@ BEGIN
             new_version, min_required_version, min_required_version;
     END IF;
 
-    -- Allow rolling upgrades: patch differences are fine, but major.minor must match
-    IF spock.version_major_minor(new_version) IS DISTINCT FROM spock.version_major_minor(src_version) THEN
-        RAISE EXCEPTION 'Spock version mismatch: new node has version %, but source version is %. Major.minor versions must match (patch differences are allowed).',
+    -- Patch differences are fine.  The new node may run a newer major.minor
+    -- than the existing nodes (e.g. a 5.1.x node joining 5.0.x nodes), but
+    -- never an older one: the new node's sync worker knows how to talk to
+    -- older providers, not the other way around.  The source is checked
+    -- here, every other existing node in the loop below.
+    IF spock.version_major_minor(new_version) < spock.version_major_minor(src_version) THEN
+        RAISE EXCEPTION 'Spock version mismatch: new node has version %, but source node has version %. The new node must run the same or a newer major.minor version than every existing node.',
             new_version, src_version;
     END IF;
 
@@ -145,20 +156,192 @@ BEGIN
         END IF;
 
         IF spock.version_to_array(node_version) < spock.version_to_array(min_required_version) THEN
-            version_mismatch := true;
             RAISE EXCEPTION 'Spock version mismatch: node % has version %, but required version is at least %. All nodes must have version % or later.',
                 node_rec.node_name, node_version, min_required_version, min_required_version;
         END IF;
 
-        -- Allow rolling upgrades: patch differences are fine, but major.minor must match
-        IF spock.version_major_minor(node_version) IS DISTINCT FROM spock.version_major_minor(new_version) THEN
-            RAISE EXCEPTION 'Spock version mismatch: new node has version %, but found node version %. Major.minor versions must match (patch differences are allowed).',
-                new_version, node_version;
+        -- Existing nodes may differ from each other (a cluster is mixed from
+        -- the first newer node on), but none may be newer than the new node.
+        IF spock.version_major_minor(new_version) < spock.version_major_minor(node_version) THEN
+            RAISE EXCEPTION 'Spock version mismatch: new node has version %, but node % has version %. The new node must run the same or a newer major.minor version than every existing node.',
+                new_version, node_rec.node_name, node_version;
         END IF;
+
+        IF spock.version_major_minor(node_version) IS DISTINCT FROM spock.version_major_minor(new_version) THEN
+            version_mismatch := true;
+        END IF;
+        existing_versions := concat_ws(', ', existing_versions, node_rec.node_name || ' ' || node_version);
     END LOOP;
+
+    IF version_mismatch THEN
+        RAISE NOTICE 'Mixed-version add: new node runs Spock %, existing nodes run: %', new_version, existing_versions;
+    END IF;
 
     IF verb THEN
         RAISE NOTICE 'Version check passed: All nodes running Spock version % or later. Source version is %, new node version is %', min_required_version, src_version, new_version;
+    END IF;
+END;
+$$;
+
+-- ============================================================================
+-- Function: source_row_filter_problems
+-- Purpose : List the row filters stored on the source node that
+--           repset_add_table() on this node would reject.  add_node copies
+--           every table's row filter to the new node in its last phase, and
+--           only a simple expression passes there: columns, constants,
+--           built-in operators, types and collations, and immutable built-in
+--           functions.  A filter stored by Spock 5.0.x on PostgreSQL 15 to 17
+--           may not be one, and the source keeps using it.
+--
+--           A source with spock.check_row_filters() (5.1.0 and later) runs
+--           the check itself.  On an older source the stored expression trees
+--           are scanned for the same things: node types other than the
+--           allowed ones, system columns, user-defined operators, types and
+--           collations, and functions that are user-defined or not
+--           immutable.  The scan rejects the same filters; for a filter with
+--           more than one problem it may name a different one.  Tables in the
+--           pgedge_ace schema are left out, as in sync_repsets_from_source().
+-- Arguments:
+--   src_dsn   - DSN of the source node.
+--   use_check - true to call spock.check_row_filters() on the source, false
+--               to scan; NULL (the default) calls it where the source has it.
+-- Returns  : one row per rejected filter: set name, table, problem.
+-- ============================================================================
+CREATE OR REPLACE FUNCTION spock.source_row_filter_problems(
+    src_dsn   text,
+    use_check boolean DEFAULT NULL,
+    OUT set_name text,
+    OUT relname  text,
+    OUT problem  text
+) RETURNS SETOF record LANGUAGE plpgsql AS $$
+BEGIN
+    IF use_check IS NULL THEN
+        SELECT t.has INTO use_check
+          FROM dblink(src_dsn,
+                      'SELECT pg_catalog.to_regprocedure(''spock.check_row_filters()'') IS NOT NULL')
+               AS t(has boolean);
+    END IF;
+
+    IF use_check THEN
+        RETURN QUERY
+        SELECT * FROM dblink(src_dsn, $q$
+            SELECT f.set_name,
+                   quote_ident(n.nspname) || '.' || quote_ident(c.relname),
+                   f.problem
+              FROM spock.check_row_filters() f
+              JOIN pg_catalog.pg_class c ON c.oid = f.relation
+              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname <> 'pgedge_ace'
+               AND f.set_name IS NOT NULL
+             ORDER BY 1, 2$q$)
+            AS t(set_name text, relname text, problem text);
+        RETURN;
+    END IF;
+
+    -- The scan reads the stored node trees as text.  Node names and field
+    -- names are the same on PostgreSQL 15 to 19.  A node starts with a brace
+    -- at the start of the text or after a space or an opening parenthesis; a
+    -- brace inside a string token is written after a backslash, so it is not
+    -- taken for one.  The patterns have no backslashes, so they mean the same
+    -- whatever standard_conforming_strings is on the source.
+    RETURN QUERY
+    SELECT * FROM dblink(src_dsn, $q$
+        WITH f AS (
+            SELECT rs.set_name::text AS set_name,
+                   quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS relname,
+                   rst.set_row_filter::text AS tree
+              FROM spock.replication_set_table rst
+              JOIN spock.replication_set rs ON rs.set_id = rst.set_id
+              JOIN spock.local_node ln ON rs.set_nodeid = ln.node_id
+              JOIN pg_catalog.pg_class c ON c.oid = rst.set_reloid
+              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             WHERE rst.set_row_filter IS NOT NULL
+               AND n.nspname <> 'pgedge_ace'
+        ), o AS (
+            -- Operators: OpExpr, DistinctExpr, NullIfExpr, ScalarArrayOpExpr
+            -- and the list of a RowCompareExpr.
+            SELECT f.relname, f.set_name, x.opno::oid AS opno
+              FROM f, LATERAL (
+                    SELECT m[1] FROM regexp_matches(f.tree, ':opno ([0-9]+)', 'g') AS m
+                    UNION ALL
+                    SELECT unnest(string_to_array(trim(m[1]), ' '))
+                      FROM regexp_matches(f.tree, ':opnos [(]o ([0-9 ]+)[)]', 'g') AS m
+                   ) AS x(opno)
+        ), fn AS (
+            SELECT f.relname, f.set_name, m[1]::oid AS fnoid
+              FROM f, regexp_matches(f.tree, ':funcid ([0-9]+)', 'g') AS m
+            UNION ALL
+            SELECT o.relname, o.set_name, op.oprcode::oid
+              FROM o JOIN pg_catalog.pg_operator op ON op.oid = o.opno
+        )
+        SELECT f.set_name, f.relname,
+               CASE
+               WHEN EXISTS (SELECT 1 FROM regexp_matches(f.tree, '(?:^|[ (])[{]([A-Z]+)', 'g') AS m
+                             WHERE m[1] NOT IN ('VAR', 'CONST', 'OPEXPR', 'DISTINCTEXPR',
+                                                'NULLIFEXPR', 'SCALARARRAYOPEXPR',
+                                                'ROWCOMPAREEXPR', 'FUNCEXPR', 'BOOLEXPR',
+                                                'RELABELTYPE', 'COLLATEEXPR', 'CASEEXPR',
+                                                'CASEWHEN', 'CASETESTEXPR', 'ARRAYEXPR',
+                                                'ROWEXPR', 'COALESCEEXPR', 'MINMAXEXPR',
+                                                'XMLEXPR', 'NULLTEST', 'BOOLEANTEST'))
+                   THEN 'Only columns, constants, built-in operators, built-in data types, built-in collations, and immutable built-in functions are allowed.'
+               WHEN f.tree ~ ':varattno -[0-9]'
+                   THEN 'System columns are not allowed.'
+               WHEN EXISTS (SELECT 1 FROM o WHERE o.relname = f.relname AND o.set_name = f.set_name
+                                              AND o.opno >= 16384)
+                   THEN 'User-defined operators are not allowed.'
+               WHEN EXISTS (SELECT 1 FROM regexp_matches(f.tree,
+                                ':(vartype|consttype|funcresulttype|opresulttype|resulttype|casetype|typeId|array_typeid|row_typeid|coalescetype|minmaxtype|type) ([0-9]+)', 'g') AS m
+                             WHERE m[2]::oid >= 16384)
+                   THEN 'User-defined types are not allowed.'
+               WHEN EXISTS (SELECT 1 FROM fn
+                              LEFT JOIN pg_catalog.pg_proc p ON p.oid = fn.fnoid
+                             WHERE fn.relname = f.relname AND fn.set_name = f.set_name
+                               AND (fn.fnoid >= 16384 OR p.provolatile IS DISTINCT FROM 'i'))
+                   THEN 'User-defined or built-in mutable functions are not allowed.'
+               WHEN EXISTS (SELECT 1 FROM regexp_matches(f.tree,
+                                ':(varcollid|constcollid|funccollid|opcollid|inputcollid|resultcollid|collOid|casecollid|array_collid|coalescecollid|minmaxcollid|collation) ([0-9]+)', 'g') AS m
+                             WHERE m[2]::oid >= 16384)
+                   THEN 'User-defined collations are not allowed.'
+               END
+          FROM f
+         ORDER BY 1, 2$q$)
+        AS t(set_name text, relname text, problem text)
+     WHERE t.problem IS NOT NULL;
+END;
+$$;
+
+-- ============================================================================
+-- Procedure: check_source_row_filters
+-- Purpose : Stop add_node before it changes anything when the source node
+--           has a row filter that the new node cannot copy.  Without this
+--           check the copy fails in the last phase, after the data sync, and
+--           leaves the new node half added.
+-- Arguments:
+--   src_dsn - DSN of the source node.
+--   verb    - Verbose output flag.
+-- ============================================================================
+CREATE OR REPLACE PROCEDURE spock.check_source_row_filters(
+    src_dsn text,
+    verb    boolean DEFAULT false
+) LANGUAGE plpgsql AS $$
+DECLARE
+    problems text;
+BEGIN
+    SELECT string_agg(format('%s in replication set "%s": %s', p.relname, p.set_name, p.problem),
+                      E'\n' ORDER BY p.set_name, p.relname)
+      INTO problems
+      FROM spock.source_row_filter_problems(src_dsn) p;
+
+    IF problems IS NOT NULL THEN
+        RAISE NOTICE '    [FAILED] %', rpad('Row filters on the source that the new node cannot copy', 60, ' ');
+        RAISE EXCEPTION 'Exiting add_node: the source node has row filters that are not simple expressions, and the new node cannot copy them:%',
+            E'\n' || problems
+            USING HINT = 'Replace each of these filters on the source with one that uses only columns, constants, built-in operators, types and collations, and immutable built-in functions, then run add_node again.';
+    END IF;
+
+    IF verb THEN
+        RAISE NOTICE '    OK: %', rpad('Row filters on the source can be copied to the new node', 120, ' ');
     END IF;
 END;
 $$;
@@ -276,7 +459,7 @@ DECLARE
     remotesql text;
     exists_count int;
     skip_schema_list text;
-    existing_schemas text;
+    existing_schemas text[];
     remotesql_schema text;
 BEGIN
     -- Auto-detect existing schemas on new node when synchronize_structure is true
@@ -284,10 +467,14 @@ BEGIN
 
     IF synchronize_structure THEN
         BEGIN
-            -- Query existing schemas on the new node (excluding system schemas)
-            remotesql_schema := 'SELECT string_agg(schema_name, '','') as schemas
+            -- Query existing schemas on the new node (excluding system schemas).
+            -- lolor is excluded here: putting it into skip_schema would also
+            -- exclude the lolor tables from the initial data sync.  The dump
+            -- creates the extension with IF NOT EXISTS, which does nothing
+            -- on a node that already has it.
+            remotesql_schema := 'SELECT array_agg(schema_name::text) as schemas
                                 FROM information_schema.schemata
-                                WHERE schema_name NOT IN (''information_schema'', ''pg_catalog'', ''pg_toast'', ''spock'', ''public'')
+                                WHERE schema_name NOT IN (''information_schema'', ''pg_catalog'', ''pg_toast'', ''spock'', ''public'', ''lolor'')
                                 AND schema_name NOT LIKE ''pg_temp_%''
                                 AND schema_name NOT LIKE ''pg_toast_temp_%''';
 
@@ -295,12 +482,12 @@ BEGIN
                 RAISE NOTICE '[QUERY] Detecting existing schemas on new node: %', remotesql_schema;
             END IF;
 
-            SELECT schemas INTO existing_schemas FROM dblink(node_dsn, remotesql_schema) AS t(schemas text);
+            SELECT schemas INTO existing_schemas FROM dblink(node_dsn, remotesql_schema) AS t(schemas text[]);
 
-            IF existing_schemas IS NOT NULL AND existing_schemas != '' THEN
-                skip_schema_list := 'ARRAY[''' || replace(existing_schemas, ',', ''',''') || ''']::text[]';
+            IF existing_schemas IS NOT NULL AND cardinality(existing_schemas) > 0 THEN
+                skip_schema_list := format('%L::text[]', existing_schemas);
                 IF verb THEN
-                    RAISE NOTICE '[INFO] Found existing schemas to skip: %', existing_schemas;
+                    RAISE NOTICE '[INFO] Found existing schemas to skip: %', array_to_string(existing_schemas, ',');
                 END IF;
             ELSE
                 IF verb THEN
@@ -1096,6 +1283,361 @@ END;
 $$ LANGUAGE plpgsql IMMUTABLE;
 
 -- ============================================================================
+-- Function: node_repset_list
+-- Purpose : Return a node's replication sets as an SQL array literal suitable
+--           for the replication_sets argument of spock.create_sub().
+--
+--           Subscriptions used to be pinned to the three built-in sets
+--           (default, default_insert_only, ddl_sql), which silently dropped
+--           every table that only lives in a user-created set.
+--
+--           This must always be called with the DSN of the subscription's
+--           PROVIDER. A subscription's replication set names are resolved on
+--           the provider, by get_replication_sets() in spock_repset.c, and a
+--           name the provider does not have is an ERROR there ("replication
+--           set %s not found"), not something it ignores. The walsender then
+--           refuses START_REPLICATION and the apply worker retries forever.
+--           Replication sets are per-node local state, so two existing nodes
+--           can legitimately have different ones.
+-- Arguments:
+--   node_dsn - DSN of the provider node.
+-- Returns  : text, e.g. ARRAY['default', 'default_insert_only', 'ddl_sql']
+-- ============================================================================
+CREATE OR REPLACE FUNCTION spock.node_repset_list(node_dsn text)
+RETURNS text LANGUAGE plpgsql AS $$
+DECLARE
+    sets text[];
+BEGIN
+    SELECT array_agg(set_name ORDER BY set_name)
+      INTO sets
+      FROM dblink(node_dsn,
+               'SELECT rs.set_name
+                  FROM spock.replication_set rs
+                  JOIN spock.local_node ln ON rs.set_nodeid = ln.node_id')
+        AS t(set_name text);
+
+    -- A Spock node always has the built-in sets, so an empty result means the
+    -- DSN does not point at a node. Fall back rather than build an empty array.
+    IF sets IS NULL OR array_length(sets, 1) IS NULL THEN
+        sets := ARRAY['default', 'default_insert_only', 'ddl_sql'];
+    END IF;
+
+    RETURN 'ARRAY[' ||
+           (SELECT string_agg(quote_literal(s), ', ' ORDER BY i)
+              FROM unnest(sets) WITH ORDINALITY AS u(s, i)) ||
+           ']';
+END;
+$$;
+
+-- ============================================================================
+-- Function: repset_diff
+-- Purpose : List the replication set entries that differ between two nodes.
+--           An entry is a set definition, a table membership (with its column
+--           list and row filter) or a sequence membership, rendered as text so
+--           the two sides can be compared directly.
+--
+--           Used after the mirroring to report drift: the source is a moving
+--           target, and a join can run for hours, so somebody may well add a
+--           table to a replication set there while it is in progress. That is
+--           reported rather than treated as a failure, because the new node is
+--           otherwise complete and the remedy is a single repset_add_table on
+--           it. Naming the exact entries is what makes that practical.
+--
+--           Tables and sequences in the pgedge_ace schema are left out, as in
+--           sync_repsets_from_source().
+-- Arguments:
+--   left_dsn  - DSN of the first node (the source, in add_node's use).
+--   right_dsn - DSN of the second node (the new node).
+-- Returns  : rows of (side, entry), where side is 'source only' or 'new only'.
+-- ============================================================================
+CREATE OR REPLACE FUNCTION spock.repset_diff(left_dsn text, right_dsn text)
+RETURNS TABLE (side text, entry text) LANGUAGE plpgsql AS $$
+DECLARE
+    entries_sql CONSTANT text :=
+        'SELECT rs.set_name || '' ['' || concat_ws('','',
+                    CASE WHEN rs.replicate_insert   THEN ''insert'' END,
+                    CASE WHEN rs.replicate_update   THEN ''update'' END,
+                    CASE WHEN rs.replicate_delete   THEN ''delete'' END,
+                    CASE WHEN rs.replicate_truncate THEN ''truncate'' END) || '']''
+           FROM spock.replication_set rs
+           JOIN spock.local_node ln ON rs.set_nodeid = ln.node_id
+         UNION ALL
+         SELECT rs.set_name || '' '' ||
+                quote_ident(n.nspname) || ''.'' || quote_ident(c.relname) ||
+                coalesce('' cols='' || rst.set_att_list::text, '''') ||
+                coalesce('' filter='' || pg_get_expr(rst.set_row_filter, rst.set_reloid), '''')
+           FROM spock.replication_set_table rst
+           JOIN spock.replication_set rs ON rs.set_id = rst.set_id
+           JOIN spock.local_node ln ON rs.set_nodeid = ln.node_id
+           JOIN pg_catalog.pg_class c ON c.oid = rst.set_reloid
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname <> ''pgedge_ace''
+         UNION ALL
+         SELECT rs.set_name || '' sequence '' ||
+                quote_ident(n.nspname) || ''.'' || quote_ident(c.relname)
+           FROM spock.replication_set_seq rss
+           JOIN spock.replication_set rs ON rs.set_id = rss.set_id
+           JOIN spock.local_node ln ON rs.set_nodeid = ln.node_id
+           JOIN pg_catalog.pg_class c ON c.oid = rss.set_seqoid
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname <> ''pgedge_ace''';
+    left_entries  text[];
+    right_entries text[];
+BEGIN
+    SELECT coalesce(array_agg(e), ARRAY[]::text[]) INTO left_entries
+      FROM dblink(left_dsn, entries_sql) AS t(e text);
+    SELECT coalesce(array_agg(e), ARRAY[]::text[]) INTO right_entries
+      FROM dblink(right_dsn, entries_sql) AS t(e text);
+
+    RETURN QUERY
+        SELECT 'source only', e
+          FROM unnest(left_entries) AS e
+         WHERE e <> ALL (right_entries)
+         UNION ALL
+        SELECT 'new only', e
+          FROM unnest(right_entries) AS e
+         WHERE e <> ALL (left_entries)
+         ORDER BY 1, 2;
+END;
+$$;
+
+-- ============================================================================
+-- Function: sync_repsets_from_source
+-- Purpose : Make the new node's replication sets an exact copy of the source
+--           node's: the set definitions, the table memberships (including
+--           column lists and row filters) and the sequence memberships.
+--
+--           This has to run after the structure and data sync, because the
+--           tables must exist locally before they can be added to a set.
+--
+--           Nothing in Spock copies replication set membership. What actually
+--           populates the sets on a freshly joined node is AutoDDL firing
+--           while pg_restore replays the structure dump, which routes each
+--           table by policy (primary key or replica identity to 'default',
+--           otherwise 'default_insert_only') rather than by what the source
+--           says. That derived membership is wiped here and replaced by the
+--           source's, so a table the user deliberately removed from a set on
+--           the source does not reappear on the new node, and extension-owned
+--           tables such as lolor's (which AutoDDL skips entirely, because it
+--           ignores anything created by CREATE EXTENSION) no longer have to be
+--           added by hand.
+--
+--           Tables and sequences in the pgedge_ace schema are neither cleared
+--           nor copied. ACE state is node-local: the structure and data sync
+--           leave that schema out, so its tables may not exist on the new node,
+--           and AutoDDL may have put them in a set on the source.
+--
+--           Everything here runs on the new node, but it must NOT be called
+--           directly from add_node: add_node holds one transaction open across
+--           all of its phases, so the AccessShareLock these queries take on
+--           spock.local_node would be held for the rest of the run. The later
+--           phases reach the new node over dblink, in a second session, and
+--           spock.sub_enable() there wants ShareUpdateExclusiveLock on the same
+--           catalog. The two sessions would wait on each other forever, with
+--           the deadlock detector unable to see it because add_node is blocked
+--           on a network read. add_node therefore invokes this over dblink too,
+--           so every statement commits and releases its locks immediately.
+-- Arguments:
+--   src_dsn       - DSN of the source node.
+--   new_node_name - Name of the node being added (for messages only).
+--   verb          - Verbose output flag.
+-- ============================================================================
+CREATE OR REPLACE FUNCTION spock.sync_repsets_from_source(
+    src_dsn       text,
+    new_node_name text,
+    verb          boolean
+) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE
+    rec           RECORD;
+    created       integer := 0;
+    altered       integer := 0;
+    dropped       integer := 0;
+    cleared       integer := 0;
+    added         integer := 0;
+    added_seqs    integer := 0;
+    missing       text[]  := ARRAY[]::text[];
+BEGIN
+
+    -- ------------------------------------------------------------------
+    -- 1. Drop the membership AutoDDL derived during the structure restore.
+    --    The source's memberships are replayed below; keeping both would
+    --    leave two sources of truth. include_partitions is false throughout
+    --    so that the source's rows are mirrored one for one: if the source
+    --    has a partition in a set, it has its own row there.
+    -- ------------------------------------------------------------------
+    FOR rec IN
+        SELECT rs.set_name, rst.set_reloid
+          FROM spock.replication_set_table rst
+          JOIN spock.replication_set rs ON rs.set_id = rst.set_id
+          JOIN spock.local_node ln ON rs.set_nodeid = ln.node_id
+          JOIN pg_catalog.pg_class c ON c.oid = rst.set_reloid
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname <> 'pgedge_ace'
+    LOOP
+        PERFORM spock.repset_remove_table(rec.set_name::name, rec.set_reloid, false);
+        cleared := cleared + 1;
+    END LOOP;
+
+    FOR rec IN
+        SELECT rs.set_name, rss.set_seqoid
+          FROM spock.replication_set_seq rss
+          JOIN spock.replication_set rs ON rs.set_id = rss.set_id
+          JOIN spock.local_node ln ON rs.set_nodeid = ln.node_id
+          JOIN pg_catalog.pg_class c ON c.oid = rss.set_seqoid
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname <> 'pgedge_ace'
+    LOOP
+        PERFORM spock.repset_remove_seq(rec.set_name::name, rec.set_seqoid);
+        cleared := cleared + 1;
+    END LOOP;
+
+    IF cleared > 0 THEN
+        RAISE NOTICE '    OK: %', rpad('Cleared ' || cleared || ' auto-derived replication set entries', 120, ' ');
+    END IF;
+
+    -- ------------------------------------------------------------------
+    -- 2. Replication set definitions. The three built-in sets already exist
+    --    (spock.node_create() creates them), so those are altered into shape
+    --    and the rest are created.
+    --
+    --    The source is read once, into a temp table, and both the create/alter
+    --    pass and the drop pass below work from that snapshot. Reading it twice
+    --    would let a set created on the source in between be created here and
+    --    then immediately dropped again.
+    -- ------------------------------------------------------------------
+    CREATE TEMP TABLE IF NOT EXISTS temp_src_repsets (
+        set_name text PRIMARY KEY,
+        ins boolean,
+        upd boolean,
+        del boolean,
+        trunc boolean
+    );
+    TRUNCATE temp_src_repsets;
+
+    INSERT INTO temp_src_repsets
+        SELECT * FROM dblink(src_dsn,
+                   'SELECT rs.set_name, rs.replicate_insert, rs.replicate_update,
+                           rs.replicate_delete, rs.replicate_truncate
+                      FROM spock.replication_set rs
+                      JOIN spock.local_node ln ON rs.set_nodeid = ln.node_id')
+            AS t(set_name text, ins boolean, upd boolean, del boolean, trunc boolean);
+
+    FOR rec IN SELECT * FROM temp_src_repsets
+    LOOP
+        IF EXISTS (SELECT 1
+                     FROM spock.replication_set rs
+                     JOIN spock.local_node ln ON rs.set_nodeid = ln.node_id
+                    WHERE rs.set_name = rec.set_name) THEN
+            PERFORM spock.repset_alter(rec.set_name::name, rec.ins, rec.upd,
+                                       rec.del, rec.trunc);
+            altered := altered + 1;
+        ELSE
+            PERFORM spock.repset_create(rec.set_name::name, rec.ins, rec.upd,
+                                        rec.del, rec.trunc);
+            created := created + 1;
+            IF verb THEN
+                RAISE NOTICE '[INFO] Created replication set % on %', rec.set_name, new_node_name;
+            END IF;
+        END IF;
+    END LOOP;
+
+    -- Any set the source does not have should not exist here either.
+    FOR rec IN
+        SELECT rs.set_name
+          FROM spock.replication_set rs
+          JOIN spock.local_node ln ON rs.set_nodeid = ln.node_id
+         WHERE rs.set_name NOT IN (SELECT set_name FROM temp_src_repsets)
+    LOOP
+        PERFORM spock.repset_drop(rec.set_name::name, true);
+        dropped := dropped + 1;
+        IF verb THEN
+            RAISE NOTICE '[INFO] Dropped replication set % (absent on source)', rec.set_name;
+        END IF;
+    END LOOP;
+
+    RAISE NOTICE '    OK: %', rpad('Replication sets: ' || created || ' created, ' ||
+                                   altered || ' updated, ' || dropped || ' dropped', 120, ' ');
+
+    -- ------------------------------------------------------------------
+    -- 3. Table membership, with column lists and row filters.
+    -- ------------------------------------------------------------------
+    FOR rec IN
+        SELECT * FROM dblink(src_dsn,
+                   'SELECT rs.set_name,
+                           quote_ident(n.nspname) || ''.'' || quote_ident(c.relname),
+                           rst.set_att_list,
+                           pg_get_expr(rst.set_row_filter, rst.set_reloid)
+                      FROM spock.replication_set_table rst
+                      JOIN spock.replication_set rs ON rs.set_id = rst.set_id
+                      JOIN spock.local_node ln ON rs.set_nodeid = ln.node_id
+                      JOIN pg_catalog.pg_class c ON c.oid = rst.set_reloid
+                      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                     WHERE n.nspname <> ''pgedge_ace''')
+            AS t(set_name text, relname text, att_list text[], row_filter text)
+    LOOP
+        IF to_regclass(rec.relname) IS NULL THEN
+            missing := missing || rec.relname;
+            CONTINUE;
+        END IF;
+
+        PERFORM spock.repset_add_table(rec.set_name::name,
+                                       rec.relname::regclass,
+                                       false,          -- synchronize_data
+                                       rec.att_list,
+                                       rec.row_filter,
+                                       false);         -- include_partitions
+        added := added + 1;
+    END LOOP;
+
+    IF array_length(missing, 1) IS NOT NULL THEN
+        RAISE NOTICE '    [FAILED] %', rpad('Tables replicated by the source are missing on ' || new_node_name, 60, ' ');
+        RAISE EXCEPTION 'Exiting add_node: the source node replicates tables that do not exist on %: %. The new node cannot join until they are present.',
+            new_node_name, array_to_string(missing, ', ');
+    END IF;
+
+    -- ------------------------------------------------------------------
+    -- 4. Sequence membership.
+    -- ------------------------------------------------------------------
+    FOR rec IN
+        SELECT * FROM dblink(src_dsn,
+                   'SELECT rs.set_name,
+                           quote_ident(n.nspname) || ''.'' || quote_ident(c.relname)
+                      FROM spock.replication_set_seq rss
+                      JOIN spock.replication_set rs ON rs.set_id = rss.set_id
+                      JOIN spock.local_node ln ON rs.set_nodeid = ln.node_id
+                      JOIN pg_catalog.pg_class c ON c.oid = rss.set_seqoid
+                      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                     WHERE n.nspname <> ''pgedge_ace''')
+            AS t(set_name text, relname text)
+    LOOP
+        IF to_regclass(rec.relname) IS NULL THEN
+            missing := missing || rec.relname;
+            CONTINUE;
+        END IF;
+
+        PERFORM spock.repset_add_seq(rec.set_name::name, rec.relname::regclass, false);
+        added_seqs := added_seqs + 1;
+    END LOOP;
+
+    IF array_length(missing, 1) IS NOT NULL THEN
+        RAISE NOTICE '    [FAILED] %', rpad('Sequences replicated by the source are missing on ' || new_node_name, 60, ' ');
+        RAISE EXCEPTION 'Exiting add_node: the source node replicates sequences that do not exist on %: %.',
+            new_node_name, array_to_string(missing, ', ');
+    END IF;
+
+    RAISE NOTICE '    OK: %', rpad('Replication set membership: ' || added || ' tables, ' ||
+                                   added_seqs || ' sequences copied from source', 120, ' ');
+
+    -- Drift against the source is reported by the caller, not here: this runs
+    -- in a dblink session, and dblink discards remote NOTICE and WARNING, so a
+    -- complaint raised at this point would never reach the operator.
+    RETURN 'replication sets: ' || created || ' created, ' || altered ||
+           ' updated, ' || dropped || ' dropped; membership: ' || added ||
+           ' tables, ' || added_seqs || ' sequences copied from source';
+END;
+$$;
+
+-- ============================================================================
 -- Procedure to verify prerequisites for adding a new node
 -- (Combines Phase 1: Validating source node prerequisites and Phase 2: Validating new node prerequisites)
 -- ============================================================================
@@ -1155,20 +1697,56 @@ BEGIN
             RAISE EXCEPTION 'Exiting add_node: Database % does not exist on new node. Please create it first.', new_db_name;
     END;
 
-    -- Check if they previously installed lolor on the destination.
-    -- They should not have run CREATE EXTENSION yet
+    -- Check lolor state on the destination. Having the lolor extension
+    -- installed is fine, but pre-existing large object data would conflict
+    -- with the data synchronized from the source.
     DECLARE
-        user_table_count integer;
+        new_lolor_installed boolean;
+        new_lolor_major integer;
+        lolor_row_count bigint;
+        src_lolor_installed boolean;
         remotesql text;
     BEGIN
-        remotesql := 'SELECT count(*) FROM pg_tables WHERE schemaname = ''lolor''';
-        SELECT * FROM dblink(new_node_dsn, remotesql) AS t(count integer) INTO user_table_count;
+        remotesql := 'SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_extension WHERE extname = ''lolor'')';
+        SELECT * FROM dblink(new_node_dsn, remotesql) AS t(installed boolean) INTO new_lolor_installed;
 
-        IF user_table_count > 0 THEN
-            RAISE NOTICE '    [FAILED] %', rpad('Database ' || new_db_name || ' has the lolor extension installed or remaining lolor data.', 120, ' ');
-            RAISE EXCEPTION 'Exiting add_node: Database % has the lolor extension installed or remaining lolor user data.', new_db_name;
+        IF new_lolor_installed THEN
+            remotesql := 'SELECT (SELECT count(*) FROM lolor.pg_largeobject) + (SELECT count(*) FROM lolor.pg_largeobject_metadata)';
+            SELECT * FROM dblink(new_node_dsn, remotesql) AS t(row_count bigint) INTO lolor_row_count;
+
+            IF lolor_row_count > 0 THEN
+                RAISE NOTICE '    [FAILED] %', rpad('Database ' || new_db_name || ' has pre-existing large object data in the lolor tables', 120, ' ');
+                RAISE EXCEPTION 'Exiting add_node: Database % on new node has pre-existing large object data in the lolor tables. The lolor tables must be empty so the large object data from the source node can be synchronized.', new_db_name;
+            ELSE
+                RAISE NOTICE '    OK: %', rpad('Checking database ' || new_db_name || ' lolor tables are empty', 120, ' ');
+            END IF;
         ELSE
-            RAISE NOTICE '    OK: %', rpad('Checking database ' || new_db_name || ' to ensure lolor is not installed', 120, ' ');
+            -- Tables left in the lolor schema without the extension would
+            -- make the structure synchronization fail when it creates lolor.
+            remotesql := 'SELECT count(*) FROM pg_tables WHERE schemaname = ''lolor''';
+            SELECT * FROM dblink(new_node_dsn, remotesql) AS t(row_count bigint) INTO lolor_row_count;
+
+            IF lolor_row_count > 0 THEN
+                RAISE NOTICE '    [FAILED] %', rpad('Database ' || new_db_name || ' has tables in the lolor schema but not the lolor extension', 120, ' ');
+                RAISE EXCEPTION 'Exiting add_node: Database % on new node has tables in the lolor schema but does not have the lolor extension installed. Please drop them or run CREATE EXTENSION lolor on a clean database first.', new_db_name;
+            END IF;
+        END IF;
+
+        -- The structure synchronization creates lolor on the new node when
+        -- the source has it.  lolor 2.0 and later refuses to be created
+        -- while another session is connected, and add_node keeps one open,
+        -- so that lolor must be there before the join.
+        remotesql := 'SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_extension WHERE extname = ''lolor'')';
+        SELECT * FROM dblink(src_dsn, remotesql) AS t(installed boolean) INTO src_lolor_installed;
+
+        remotesql := 'SELECT (SELECT substring(default_version from ''^[0-9]+'')::integer FROM pg_catalog.pg_available_extensions WHERE name = ''lolor'')';
+        SELECT * FROM dblink(new_node_dsn, remotesql) AS t(major integer) INTO new_lolor_major;
+
+        IF src_lolor_installed AND NOT new_lolor_installed AND new_lolor_major >= 2 THEN
+            RAISE NOTICE '    [FAILED] %', rpad('Source node has lolor installed but database ' || new_db_name || ' does not', 120, ' ');
+            RAISE EXCEPTION 'Exiting add_node: Source node has the lolor extension installed but database % on new node does not. This version of lolor cannot be created by the structure synchronization. Please run CREATE EXTENSION lolor on the new node first.', new_db_name;
+        ELSE
+            RAISE NOTICE '    OK: %', rpad('Checking lolor requirements for database ' || new_db_name, 120, ' ');
         END IF;
     END;
 
@@ -1177,7 +1755,9 @@ BEGIN
         user_table_count integer;
         remotesql text;
     BEGIN
-        remotesql := 'SELECT count(*) FROM pg_tables WHERE schemaname NOT IN (''information_schema'', ''pg_catalog'', ''pg_toast'', ''spock'') AND schemaname NOT LIKE ''pg_temp_%'' AND schemaname NOT LIKE ''pg_toast_temp_%''';
+        -- lolor tables are excluded: they belong to the lolor extension and
+        -- their emptiness is enforced by the lolor check above.
+        remotesql := 'SELECT count(*) FROM pg_tables WHERE schemaname NOT IN (''information_schema'', ''pg_catalog'', ''pg_toast'', ''spock'', ''lolor'') AND schemaname NOT LIKE ''pg_temp_%'' AND schemaname NOT LIKE ''pg_toast_temp_%''';
         SELECT * FROM dblink(new_node_dsn, remotesql) AS t(count integer) INTO user_table_count;
 
         IF user_table_count > 0 THEN
@@ -1185,6 +1765,63 @@ BEGIN
             RAISE EXCEPTION 'Exiting add_node: Database % on new node has user-created tables. It must be a freshly created database with no user tables (only system and extension tables allowed).', new_db_name;
         ELSE
             RAISE NOTICE '    OK: %', rpad('Checking database ' || new_db_name || ' has no user-created tables', 120, ' ');
+        END IF;
+    END;
+
+    -- Check that the source replicates nothing in a schema that the new node
+    -- already has, unless the new node has that table or sequence too.  The
+    -- subscription from the source skips such schemas (skip_schema), so the
+    -- structure and data sync would not create those relations, Phase 8 could
+    -- not add them to the replication sets, and changes to them from the
+    -- source would fail to apply on the new node.  The schema list is the one
+    -- create_sub() puts into skip_schema.  pgedge_ace is left out, as in
+    -- Phase 8.
+    DECLARE
+        new_schemas text[];
+        new_rels    text[];
+        skipped     text;
+    BEGIN
+        SELECT coalesce(array_agg(t.nspname), ARRAY[]::text[]) INTO new_schemas
+          FROM dblink(new_node_dsn,
+                   'SELECT schema_name FROM information_schema.schemata
+                     WHERE schema_name NOT IN (''information_schema'', ''pg_catalog'', ''pg_toast'', ''spock'', ''public'', ''lolor'')
+                       AND schema_name NOT LIKE ''pg_temp_%''
+                       AND schema_name NOT LIKE ''pg_toast_temp_%''') AS t(nspname text);
+
+        SELECT coalesce(array_agg(t.relname), ARRAY[]::text[]) INTO new_rels
+          FROM dblink(new_node_dsn, format(
+                   'SELECT quote_ident(n.nspname) || ''.'' || quote_ident(c.relname)
+                      FROM pg_catalog.pg_class c
+                      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                     WHERE n.nspname = ANY (%L::text[])
+                       AND c.relkind IN (''r'', ''p'', ''S'')', new_schemas)) AS t(relname text);
+
+        SELECT string_agg(DISTINCT t.relname, ', ' ORDER BY t.relname) INTO skipped
+          FROM dblink(src_dsn,
+                   'SELECT n.nspname, quote_ident(n.nspname) || ''.'' || quote_ident(c.relname)
+                      FROM spock.replication_set_table rst
+                      JOIN spock.replication_set rs ON rs.set_id = rst.set_id
+                      JOIN spock.local_node ln ON rs.set_nodeid = ln.node_id
+                      JOIN pg_catalog.pg_class c ON c.oid = rst.set_reloid
+                      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    UNION ALL
+                    SELECT n.nspname, quote_ident(n.nspname) || ''.'' || quote_ident(c.relname)
+                      FROM spock.replication_set_seq rss
+                      JOIN spock.replication_set rs ON rs.set_id = rss.set_id
+                      JOIN spock.local_node ln ON rs.set_nodeid = ln.node_id
+                      JOIN pg_catalog.pg_class c ON c.oid = rss.set_seqoid
+                      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace')
+               AS t(nspname text, relname text)
+         WHERE t.nspname = ANY (new_schemas)
+           AND t.nspname <> 'pgedge_ace'
+           AND t.relname <> ALL (new_rels);
+
+        IF skipped IS NOT NULL THEN
+            RAISE NOTICE '    [FAILED] %', rpad('Source replicates relations in schemas ' || new_node_name || ' already has', 60, ' ');
+            RAISE EXCEPTION 'Exiting add_node: the source node replicates tables or sequences in schemas that already exist on new node %: %. add_node leaves those schemas out of the structure and data sync, so these would not exist on the new node, and changes to them from the source would fail to apply there.', new_node_name, skipped
+                USING HINT = 'Drop those schemas on the new node so that add_node creates them, or remove these tables and sequences from the source''s replication sets.';
+        ELSE
+            RAISE NOTICE '    OK: %', rpad('Checking schemas ' || new_node_name || ' already has', 120, ' ');
         END IF;
     END;
 
@@ -1324,6 +1961,9 @@ $$;
 
 -- ============================================================================
 -- Procedure to configure cross-node replication
+--
+-- Not called by add_node, which creates its slots inline in Phase 3, so its
+-- notice carries no phase number.
 -- ============================================================================
 CREATE OR REPLACE PROCEDURE spock.create_replication_slots(
     src_node_name text,
@@ -1337,8 +1977,7 @@ DECLARE
     dbname text;
     slot_name text;
 BEGIN
-    -- Phase 4: Configuring cross-node replication
-    RAISE NOTICE 'Phase 4: Configuring cross-node replication';
+    RAISE NOTICE 'Configuring cross-node replication';
     BEGIN
         FOR rec IN SELECT * FROM temp_spock_nodes LOOP
             IF rec.node_name = src_node_name THEN
@@ -1403,6 +2042,7 @@ DECLARE
     _catchup_lsn       pg_lsn;
     _remote_version    int;
     _use_native        boolean := false;
+    repsets            text;
 BEGIN
     RAISE NOTICE 'Phase 3: Creating disabled subscriptions and slots';
 
@@ -1611,11 +2251,19 @@ BEGIN
                     RAISE WARNING '    Could not drop stale origin % on new node: %',
                         slot_name, SQLERRM;
             END;
+            -- Every replication set this provider has, not just the three
+            -- built-ins: a table that only lives in a user-created set would
+            -- otherwise never reach the new node, with no error reported. The
+            -- list has to come from this provider rather than from the source,
+            -- because the provider is where the names are resolved and it
+            -- errors out on one it does not have.
+            repsets := spock.node_repset_list(rec.dsn);
+
             CALL spock.create_sub(
                 new_node_dsn,                                 -- Create on new node
                 sub_name, 									  -- sub_<new_node>_<other_node>
                 rec.dsn,                                      -- Provider is other node
-                'ARRAY[''default'', ''default_insert_only'', ''ddl_sql'']', -- Replication sets
+                repsets,                                      -- Replication sets (this provider's)
                 false,                                        -- synchronize_structure
                 false,                                        -- synchronize_data
                 'ARRAY[]::text[]',                            -- forward_origins
@@ -1653,7 +2301,7 @@ DECLARE
     rec      RECORD;
 	sub_name text;
 BEGIN
-    RAISE NOTICE 'Phase 8: Enabling disabled subscriptions';
+    RAISE NOTICE 'Phase 9: Enabling disabled subscriptions';
 
     -- Check if this is a 2-node scenario (only source and new node)
     IF (SELECT count(*) FROM temp_spock_nodes WHERE node_name != src_node_name AND node_name != new_node_name) = 0 THEN
@@ -1824,11 +2472,25 @@ DECLARE
     rec                RECORD;
     subscription_count integer := 0;
 	sub_name           text;
+    repsets            text;
 BEGIN
-    RAISE NOTICE 'Phase 9: Creating subscriptions from all other nodes to new node';
+    RAISE NOTICE 'Phase 10: Creating subscriptions from all other nodes to new node';
+
+    -- The new node is the provider for every subscription created here, and by
+    -- this point its replication sets have been mirrored from the source.
+    repsets := spock.node_repset_list(new_node_dsn);
 
     -- Get all existing nodes (excluding new node)
     CALL spock.get_spock_nodes(src_dsn, verb);
+
+    -- Commit before creating the subscriptions.  Each one makes its node
+    -- pause this node's apply workers and create a slot here, and creating
+    -- a slot waits for every transaction on this node that has an xid.
+    -- add_node's own transaction has one, from the temp table above and the
+    -- earlier phases, so without this commit the slots wait for the end of
+    -- this procedure, five seconds per node, and the pause runs out
+    -- (spock.pause_timeout) before they are created.
+    COMMIT;
 
     -- For each existing node (excluding new node), create subscription TO the new node
     FOR rec IN SELECT * FROM temp_spock_nodes WHERE node_name != new_node_name LOOP
@@ -1838,7 +2500,7 @@ BEGIN
                 rec.dsn,                                      -- Create on existing node
                 sub_name, 									  -- sub_<new_node>_<existing_node>
                 new_node_dsn,                                 -- Provider is new node
-                'ARRAY[''default'', ''default_insert_only'', ''ddl_sql'']', -- Replication sets
+                repsets,                                      -- Replication sets (mirrored from source)
                 false,                                        -- synchronize_structure
                 false,                                        -- synchronize_data
                 'ARRAY[]::text[]',                            -- forward_origins
@@ -1866,6 +2528,10 @@ $$;
 
 -- ============================================================================
 -- Procedure to create new to source node subscription
+--
+-- Not part of the add_node sequence and not called by it: add_node's Phase 10
+-- loops over every node except the new one, which covers the source as well.
+-- Its notice therefore carries no phase number.
 -- ============================================================================
 CREATE OR REPLACE PROCEDURE spock.create_new_to_source_subscription(
     src_node_name text,
@@ -1876,15 +2542,19 @@ CREATE OR REPLACE PROCEDURE spock.create_new_to_source_subscription(
 ) LANGUAGE plpgsql AS $$
 DECLARE
     sub_name text := spock.gen_sub_name(new_node_name, src_node_name);
+    repsets  text;
 BEGIN
-    RAISE NOTICE 'Phase 10: Creating new to source node subscription';
+    RAISE NOTICE 'Creating new to source node subscription';
+
+    -- The new node is the provider, so the list comes from it.
+    repsets := spock.node_repset_list(new_node_dsn);
 
     -- Create subscription from new node to source node (enabled with sync)
     CALL spock.create_sub(
         src_dsn,
         sub_name,
         new_node_dsn,
-        'ARRAY[''default'', ''default_insert_only'', ''ddl_sql'']',
+        repsets,
         false,   -- synchronize_structure
         false,   -- synchronize_data
         'ARRAY[]::text[]',
@@ -1910,15 +2580,19 @@ CREATE OR REPLACE PROCEDURE spock.create_source_to_new_subscription(
 ) LANGUAGE plpgsql AS $$
 DECLARE
     sub_name text := spock.gen_sub_name(src_node_name, new_node_name);
+    repsets  text;
 BEGIN
-    RAISE NOTICE 'Phase 4: Creating source to new node subscription';
+    RAISE NOTICE 'Phase 5: Creating source to new node subscription';
+
+    -- The source is the provider for this subscription.
+    repsets := spock.node_repset_list(src_dsn);
 
     -- Create subscription from source to new node (enabled with sync)
     CALL spock.create_sub(
         new_node_dsn,                                 -- Create on new node
         sub_name, 									  -- sub_<new_node>_<src_node>
         src_dsn,                                      -- Provider is source node
-        'ARRAY[''default'', ''default_insert_only'', ''ddl_sql'']', -- Replication sets
+        repsets,                                      -- Replication sets (all of the source's)
         true,                                         -- synchronize_structure
         true,                                         -- synchronize_data
         'ARRAY[]::text[]',                            -- forward_origins
@@ -1948,7 +2622,7 @@ DECLARE
     timeout_ms integer := 180;  -- 3 minutes timeout
     remotesql text;
 BEGIN
-    RAISE NOTICE 'Phase 5: Triggering sync events on other nodes and waiting on source';
+    RAISE NOTICE 'Phase 4: Triggering sync events on other nodes and waiting on source';
 
     -- Check if this is a 2-node scenario (only source and new node)
     IF (SELECT count(*) FROM temp_spock_nodes WHERE node_name != src_node_name AND node_name != new_node_name) = 0 THEN
@@ -2327,7 +3001,7 @@ BEGIN
     COMMIT;
 
     -- Phase 10: Presenting final cluster state
-    RAISE NOTICE 'Phase 10: Presenting final cluster state';
+    RAISE NOTICE 'Phase 11: Presenting final cluster state';
 
     -- Wait for replication to be active
     RAISE NOTICE '    Waiting for replication to be active...';
@@ -2412,7 +3086,7 @@ CREATE OR REPLACE PROCEDURE spock.monitor_replication_lag(
 ) LANGUAGE plpgsql AS $$
 BEGIN
     -- Phase 11: Monitor replication lag
-    RAISE NOTICE 'Phase 11: Monitoring replication lag';
+    RAISE NOTICE 'Phase 12: Monitoring replication lag';
     CALL spock.monitor_lag_with_dblink(src_node_name, new_node_name, new_node_dsn, verb);
 END;
 $$;
@@ -2462,10 +3136,16 @@ AS
 $$
 DECLARE
     initial_node_count integer;
+    repset_summary     text;
 BEGIN
     -- Phase 0: Check Spock version compatibility across all nodes
     -- Example: Ensure all nodes are running the same Spock version before proceeding
     CALL spock.check_spock_version_compatibility(src_dsn, new_node_dsn, verb);
+
+    -- The last phase copies the source's row filters, and the new node
+    -- accepts only simple expressions.  Check them now, before anything is
+    -- created.
+    CALL spock.check_source_row_filters(src_dsn, verb);
 
     -- Phase 1: Verify prerequisites for source and new node.
     -- Example: Ensure n1 (source) and n4 (new) are ready before adding n4 to cluster n1,n2,n3.
@@ -2495,27 +3175,70 @@ BEGIN
     -- Example: Confirm n4 is caught up to n1's latest changes.
     CALL spock.check_commit_timestamp_and_advance_slot(src_node_name, src_dsn, new_node_name, new_node_dsn, verb);
 
-    -- Phase 8: Enable previously disabled subscriptions.
+    -- Phase 8: Mirror the source node's replication sets onto the new node.
+    -- Runs after the structure and data sync (the tables have to exist) and
+    -- before the new node starts acting as a provider in Phase 10, otherwise it
+    -- would send only whatever AutoDDL happened to route into the built-in
+    -- sets during the restore.
+    --
+    -- Invoked over dblink rather than called directly even though add_node is
+    -- already running on the new node: see sync_repsets_from_source() for why
+    -- holding its catalog locks for the rest of this transaction deadlocks
+    -- against the dblink session that Phase 9 enables subscriptions from.
+    RAISE NOTICE 'Phase 8: Mirroring replication sets from source node';
+    SELECT summary INTO repset_summary
+      FROM dblink(new_node_dsn,
+               format('SELECT spock.sync_repsets_from_source(%L, %L, %L::boolean)',
+                      src_dsn, new_node_name, verb)) AS t(summary text);
+    RAISE NOTICE '    OK: %', rpad(repset_summary, 120, ' ');
+
+    -- Report, but do not fail on, replication sets that moved on the source
+    -- while this join was running. A join can take hours; refusing to finish
+    -- because somebody added a table in the meantime would throw away all of
+    -- that work, when the new node is otherwise complete and the fix is one
+    -- repset_add_table away. Name the exact entries so it can be applied.
+    DECLARE
+        drift_rec  RECORD;
+        drift_list text := '';
+    BEGIN
+        FOR drift_rec IN
+            SELECT side, entry FROM spock.repset_diff(src_dsn, new_node_dsn)
+        LOOP
+            drift_list := drift_list || E'\n      ' || drift_rec.side || ': ' || drift_rec.entry;
+        END LOOP;
+
+        IF drift_list <> '' THEN
+            RAISE WARNING 'Replication sets on % no longer match %: the source changed while the node was joining.%',
+                new_node_name, src_node_name, drift_list;
+            RAISE WARNING 'Reconcile with spock.repset_add_table()/spock.repset_remove_table() on %; add_node has otherwise completed.',
+                new_node_name;
+        ELSE
+            RAISE NOTICE '    OK: %', rpad('Replication sets on ' || new_node_name ||
+                                           ' match ' || src_node_name, 120, ' ');
+        END IF;
+    END;
+
+    -- Phase 9: Enable previously disabled subscriptions.
     -- Example: Activate replication paths for n4.
     CALL spock.enable_disabled_subscriptions(src_node_name, src_dsn, new_node_name, new_node_dsn, verb);
 
-    -- Phase 9: Create subscription from new node to source node.
+    -- Phase 10: Create subscription from new node to source node.
     -- Example: Set up n4 to replicate back to n1 for bidirectional sync.
     CALL spock.create_sub_on_new_node_to_src_node(src_node_name, src_dsn, new_node_name, new_node_dsn, verb);
 
-    -- Phase 10: Present final cluster state.
+    -- Phase 11: Present final cluster state.
     -- Example: Show n1, n2, n3, n4 as fully connected and synchronized.
     CALL spock.present_final_cluster_state(src_dsn, initial_node_count, verb);
 
-    -- Phase 11: Monitor replication lag.
+    -- Phase 12: Monitor replication lag.
     -- Example: Check that n4 is keeping up with n1, n2, n3 after joining.
     CALL spock.monitor_replication_lag(src_node_name, new_node_name, new_node_dsn, verb);
 
-    -- Phase 12: Show comprehensive node status across all nodes.
+    -- Phase 13: Show comprehensive node status across all nodes.
     -- Example: Display all nodes in n1, n2, n3, n4, n5 cluster.
     CALL spock.show_all_nodes(src_dsn, verb);
 
-    -- Phase 13: Show comprehensive subscription status across all nodes.
+    -- Phase 14: Show comprehensive subscription status across all nodes.
     -- Example: Display status of all subscriptions in n1, n2, n3, n4, n5 cluster.
     CALL spock.show_all_subscription_status(src_dsn, verb);
 END;
@@ -2567,6 +3290,10 @@ DECLARE
     new_version text;
     sub_count text;
     user_table_count text;
+    new_lolor_installed boolean;
+    new_lolor_major integer;
+    lolor_row_count bigint;
+    src_lolor_installed boolean;
 BEGIN
     RAISE NOTICE '';
     RAISE NOTICE '================================================================================';
@@ -2696,20 +3423,43 @@ BEGIN
     -- Check 8: Database prerequisites (pre-check only)
     -- ========================================================================
     IF check_type = 'pre' AND new_node_dsn IS NOT NULL THEN
-        -- Check 8a: Verify lolor extension is not installed
+        -- Check 8a: lolor state. Having lolor installed is OK, but the lolor
+        -- tables must be empty, and lolor 2.0 or later must already be
+        -- installed when the source has it.
         BEGIN
-            remotesql := 'SELECT count(*) FROM pg_tables WHERE schemaname = ''lolor''';
-            SELECT * FROM dblink(new_node_dsn, remotesql) AS t(table_count text) INTO user_table_count;
+            remotesql := 'SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_extension WHERE extname = ''lolor'')';
+            SELECT * FROM dblink(new_node_dsn, remotesql) AS t(installed boolean) INTO new_lolor_installed;
 
-            IF user_table_count IS NOT NULL AND user_table_count::integer = 0 THEN
-                RAISE NOTICE 'PASS: Destination database does not have signs of lolor being installed';
-                checks_passed := checks_passed + 1;
+            IF new_lolor_installed THEN
+                remotesql := 'SELECT (SELECT count(*) FROM lolor.pg_largeobject) + (SELECT count(*) FROM lolor.pg_largeobject_metadata)';
+                SELECT * FROM dblink(new_node_dsn, remotesql) AS t(row_count bigint) INTO lolor_row_count;
             ELSE
-                RAISE NOTICE 'FAIL: Destination database has the lolor extension installed or remaining lolor user data in the lolor schema';
+                -- Tables left in the lolor schema without the extension.
+                remotesql := 'SELECT count(*) FROM pg_tables WHERE schemaname = ''lolor''';
+                SELECT * FROM dblink(new_node_dsn, remotesql) AS t(row_count bigint) INTO lolor_row_count;
+            END IF;
+
+            remotesql := 'SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_extension WHERE extname = ''lolor'')';
+            SELECT * FROM dblink(src_dsn, remotesql) AS t(installed boolean) INTO src_lolor_installed;
+
+            remotesql := 'SELECT (SELECT substring(default_version from ''^[0-9]+'')::integer FROM pg_catalog.pg_available_extensions WHERE name = ''lolor'')';
+            SELECT * FROM dblink(new_node_dsn, remotesql) AS t(major integer) INTO new_lolor_major;
+
+            IF lolor_row_count > 0 AND NOT new_lolor_installed THEN
+                RAISE NOTICE 'FAIL: Destination database has tables in the lolor schema but not the lolor extension';
                 checks_failed := checks_failed + 1;
+            ELSIF lolor_row_count > 0 THEN
+                RAISE NOTICE 'FAIL: Destination database has pre-existing large object data in the lolor tables';
+                checks_failed := checks_failed + 1;
+            ELSIF src_lolor_installed AND NOT new_lolor_installed AND new_lolor_major >= 2 THEN
+                RAISE NOTICE 'FAIL: Source node has the lolor extension installed but the destination database does not, and this version of lolor cannot be created by the structure synchronization';
+                checks_failed := checks_failed + 1;
+            ELSE
+                RAISE NOTICE 'PASS: Destination database lolor state is compatible with add_node';
+                checks_passed := checks_passed + 1;
             END IF;
         EXCEPTION WHEN OTHERS THEN
-            RAISE NOTICE 'FAIL: lolor extension check - %', SQLERRM;
+            RAISE NOTICE 'FAIL: lolor check - %', SQLERRM;
             checks_failed := checks_failed + 1;
         END;
 
@@ -2717,7 +3467,7 @@ BEGIN
         BEGIN
             remotesql := $pg_tables$
                 SELECT count(*) FROM pg_tables
-                WHERE schemaname NOT IN ('information_schema', 'pg_catalog', 'pg_toast', 'spock')
+                WHERE schemaname NOT IN ('information_schema', 'pg_catalog', 'pg_toast', 'spock', 'lolor')
                 AND schemaname NOT LIKE 'pg_temp_%'
                 AND schemaname NOT LIKE 'pg_toast_temp_%'
             $pg_tables$;
@@ -2777,3 +3527,4 @@ BEGIN
     END IF;
 END;
 $$;
+

@@ -23,8 +23,8 @@ Two things ACE needs that the host does not have until this runs:
 
 How a run is judged: ACE's exit code, plus its own words. schema-diff exits
 with a ranked code (16..64) for a difference; table comparisons print
-`TABLES DO NOT MATCH` and `Found N differences`. Either makes that check a
-failure, and the JSON reports ACE writes are kept as artefacts.
+`TABLES DO NOT MATCH` and `Found N differences`, spock-diff `Differences
+found:`, all with exit code 0. Any of these makes that check a failure, and the JSON reports ACE writes are kept as artefacts.
 """
 
 import re
@@ -37,8 +37,16 @@ from aspects.health_check.runner import Suite
 CANDIDATES = ("ace", "/usr/local/bin/ace", "/usr/bin/ace")
 
 #: Patterns in ACE's output that mean a difference was found even when the
-#: process exits zero.
-MISMATCH = re.compile(r"DO NOT MATCH|Found \d+ differences|MISMATCH", re.I)
+#: process exits zero, which spock-diff and repset-diff do. spock-diff says
+#: "Differences found:" where a clean run says "No differences found.", and
+#: repset-diff lists a table that is in the set on some nodes only as "not
+#: present on all nodes", even when its rows agree. The bare word "mismatch"
+#: is no sign of one: ACE logs "Proceeding with comparisons for mismatches..."
+#: for every table, including those that match.
+MISMATCH = re.compile(
+    r"DO NOT MATCH|Found \d+ differences"
+    r"|(?<!no )differences found(?=:)"
+    r"|\d+ table\(s\) (?:have differences|not present on all nodes)", re.I)
 
 #: What ACE says when the schema or replication set it was pointed at holds
 #: no tables. Nothing to compare is not a disagreement.

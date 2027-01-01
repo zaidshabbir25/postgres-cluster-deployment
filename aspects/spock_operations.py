@@ -435,6 +435,9 @@ def sequence_convert(executor, plan, node, sequence="public.*"):
     Plain sequences hand out the same values on every node, so a multi-master
     cluster generates colliding keys. Snowflake sequences embed a node id and
     cannot collide. Requires the snowflake extension.
+
+    `sequence` is one sequence, or 'schema.*' for every sequence in a schema
+    that can be converted safely; see _convert_schema.
     """
     ok, _ = _call(
         executor, plan, node,
@@ -446,11 +449,77 @@ def sequence_convert(executor, plan, node, sequence="public.*"):
             f"pgedge-snowflake_{plan.pg_major} (RHEL) or "
             f"pgedge-postgresql-{plan.pg_major}-snowflake (Debian) first"
         )
+    if sequence.endswith(".*"):
+        return _convert_schema(executor, plan, node, sequence[:-2])
+    return _convert_one(executor, plan, node, sequence)
+
+
+def _convert_one(executor, plan, node, sequence):
     return _call(
         executor, plan, node,
         f"SELECT snowflake.convert_sequence_to_snowflake({_lit(sequence)});",
         timeout=600,
     )
+
+
+def _convert_schema(executor, plan, node, schema):
+    """Convert every sequence in a schema that a column default draws from.
+
+    Identity columns are left alone and named. Snowflake converts one by
+    updating pg_attribute, which does not replicate, and the ALTER TABLE that
+    follows does: the peers reject it, and the next insert stops replication.
+    Sequences already converted, or that no column uses, need nothing.
+    """
+    found = pg.rows(
+        executor, node.bin_dir, node.pg_port, plan.db_user,
+        f"SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname), "
+        f"  CASE WHEN EXISTS (SELECT 1 FROM pg_depend d "
+        f"      WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid "
+        f"      AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'i') "
+        f"    THEN 'identity' "
+        f"  WHEN bool_or(pg_get_expr(a.adbin, a.adrelid) "
+        f"      NOT LIKE '%snowflake.nextval(%') THEN 'convert' "
+        f"  WHEN count(a.oid) > 0 THEN 'converted' ELSE 'unused' END "
+        f"FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        f"LEFT JOIN pg_depend u ON u.classid = 'pg_attrdef'::regclass "
+        f"  AND u.refclassid = 'pg_class'::regclass AND u.refobjid = c.oid "
+        f"LEFT JOIN pg_attrdef a ON a.oid = u.objid "
+        f"WHERE c.relkind = 'S' AND n.nspname = {_lit(schema)} "
+        f"AND NOT EXISTS (SELECT 1 FROM pg_depend e "
+        f"  WHERE e.classid = 'pg_class'::regclass AND e.objid = c.oid "
+        f"  AND e.deptype = 'e') "
+        f"GROUP BY n.nspname, c.relname, c.oid ORDER BY 1;",
+        dbname=plan.db_name, node=node.name,
+    )
+    if found is None:
+        return False, f"cannot read the sequences in schema {schema}"
+
+    kinds = {}
+    for name, kind in found:
+        kinds.setdefault(kind, []).append(name)
+    converted, failed = [], []
+    for name in kinds.get("convert", []):
+        ok, output = _convert_one(executor, plan, node, name)
+        if ok:
+            converted.append(name)
+        else:
+            failed.append(f"{name}: {output[:200]}")
+
+    lines = []
+    if failed:
+        lines.append(f"{len(failed)} failed: " + "; ".join(failed))
+    if kinds.get("identity"):
+        lines.append(
+            f"{len(kinds['identity'])} NOT converted, because converting an "
+            f"identity column stops replication: "
+            f"{', '.join(kinds['identity'])}")
+    if converted:
+        lines.append(f"{len(converted)} converted: {', '.join(converted)}")
+    if kinds.get("converted"):
+        lines.append(f"{len(kinds['converted'])} already converted")
+    if not converted and not failed:
+        lines.append(f"nothing to convert in schema {schema}")
+    return not failed, "\n  ".join(lines)
 
 
 def list_sequences(executor, plan, node, schema="public"):

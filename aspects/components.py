@@ -20,7 +20,7 @@ So each row says where its version came from:
 """
 
 from aspects import (inventory, pg_extensions, pg_server_management,
-                     platform_detect, source_build)
+                     platform_detect, repositories, source_build)
 
 # Where a packaged build puts things that are not tied to a PostgreSQL prefix.
 PACKAGE_BIN = "/usr/bin"
@@ -124,7 +124,7 @@ def rows(plan):
         listing.append({
             "name": f"spock{plan.spock_major}",
             "version": f"{branch} (branch or tag)",
-            "origin": _short(source_build.SPOCK_REPO),
+            "origin": _short(repositories.repo_for("spock")),
             "location": IN_PREFIX,
         })
     else:
@@ -201,8 +201,13 @@ def extension_rows(plan, family, prefix, channel):
         from_source = item["mode"] == pg_extensions.MODE_SOURCE
 
         if from_source:
-            version = f"{item.get('ref') or spec.default_ref} (branch or tag)"
-            origin = _short(spec.repo)
+            if item.get("ref"):
+                version = f"{item['ref']} (branch or tag)"
+            elif spec.version_series:
+                version = f"newest {spec.version_series}.x (tag)"
+            else:
+                version = f"{spec.default_ref} (branch or tag)"
+            origin = _short(repositories.repo_for(spec.name))
         else:
             version = "channel decides"
             origin = f"{channel} — {_package_names(spec, family, plan.pg_major)}"

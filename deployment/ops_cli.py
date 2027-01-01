@@ -432,7 +432,9 @@ def cmd_spock(args):
                 print("\nFix with a primary key, or "
                       "ALTER TABLE <t> REPLICA IDENTITY FULL;")
             else:
-                print("Every table has a primary key or REPLICA IDENTITY FULL.")
+                print(f"Every table in schema {args.schema!r} has a primary key "
+                      f"or REPLICA IDENTITY FULL. (Other schemas are not "
+                      f"checked; pass --schema to widen.)")
             return EXIT_FAIL if rows else EXIT_OK
 
         # --- mutations --------------------------------------------
@@ -1030,9 +1032,10 @@ def cmd_diff(args):
                 counts = payload.get("object_counts", {})
                 if counts:
                     print("Object counts per node:")
-                    rows = [{"node": n, **c} for n, c in counts.items()]
+                    rows = [{"node": n, **{k: str(v) for k, v in c.items()}}
+                            for n, c in counts.items()]
                     print(_table(rows, ["node", "columns", "indexes",
-                                        "constraints"]))
+                                        "constraints", "functions"]))
                     print()
             return _report(ok, payload, args.json, f"Schema {args.schema!r}")
 
@@ -1067,8 +1070,11 @@ def cmd_diff(args):
             if args.json:
                 print(json.dumps(payload, indent=2, default=str))
                 return EXIT_OK if ok else EXIT_FAIL
+            scope_note = ("" if ok is False
+                          else f" (schema {payload.get('schema', 'public')!r}"
+                               f"; other schemas not checked)")
             print(f"\nCluster {payload['cluster']}: "
-                  f"{'CONSISTENT' if ok else 'DIFFERENCES FOUND'}")
+                  f"{'CONSISTENT' if ok else 'DIFFERENCES FOUND'}{scope_note}")
             for name, check in payload["checks"].items():
                 if name == "tables":
                     for table, result in check.items():
@@ -1086,6 +1092,10 @@ def cmd_diff(args):
         if action == "repair":
             if not args.yes:
                 print(
+                    f"This MERGES {args.source}'s rows into {args.table} on "
+                    f"the target nodes: missing and different rows are "
+                    f"written, rows that exist only on a target are kept."
+                    if args.no_truncate else
                     f"This OVERWRITES {args.table} on the target nodes with "
                     f"{args.source}'s copy. Rows that exist only on a target "
                     f"are lost."
@@ -1105,12 +1115,18 @@ def cmd_diff(args):
                 print(json.dumps(payload, indent=2, default=str))
             else:
                 for entry in payload.get("results", []):
+                    # A merge writes the rows itself, through no subscription,
+                    # and says what it did instead.
+                    how = (f"via {entry['subscription']}"
+                           if entry.get("subscription")
+                           else f"— {entry.get('output', '')}")
                     print(f"  {'OK' if entry['ok'] else 'FAILED'} "
-                          f"{entry['node']} via {entry['subscription']}")
+                          f"{entry['node']} {how}")
                 for problem in payload.get("problems", []):
                     print(f"  PROBLEM {problem}")
                 if ok:
-                    print(f"\nOK: {args.table} resynced from {args.source}. "
+                    done = "merged" if args.no_truncate else "resynced"
+                    print(f"\nOK: {args.table} {done} from {args.source}. "
                           f"Verify with: diff table {args.table}")
             return EXIT_OK if ok else EXIT_FAIL
 
@@ -1342,7 +1358,10 @@ def _register_spock(subparsers, add_common):
     p.add_argument("sql_command", metavar="SQL")
 
     p = base("sequence-convert", "convert sequences to Snowflake sequences")
-    p.add_argument("--sequence", default="public.*")
+    p.add_argument("--sequence", default="public.*",
+                   help="one sequence, or schema.* for every sequence a "
+                        "column default uses, leaving identity columns out "
+                        "[public.*]")
 
 
 def _register_db(subparsers, add_common):

@@ -144,6 +144,26 @@ def test_verify_compares_case_insensitively(deployed_plan):
         "track_commit_timestamp": "on"}) == []
 
 
+def test_verify_accepts_debug_as_an_alias_for_debug2(deployed_plan):
+    """PostgreSQL's message-level enum makes 'debug' an alias for 'debug2':
+    the same level. Some Spock builds echo conflict_log_level as 'debug'
+    where the plan asked for 'debug2', and that must not fail the check."""
+    executor = showing(dict(REQUESTED,
+                            **{"spock.conflict_log_level": "debug"}))
+
+    assert sm.verify_gucs(executor, deployed_plan, a_node()) == []
+
+
+def test_verify_still_rejects_a_genuinely_different_log_level(deployed_plan):
+    """The alias is debug<->debug2 only; 'debug1' is a different level and
+    must still be reported as wrong."""
+    executor = showing(dict(REQUESTED,
+                            **{"spock.conflict_log_level": "debug1"}))
+
+    assert sm.verify_gucs(executor, deployed_plan, a_node()) == [
+        ("spock.conflict_log_level", "debug1", "debug2")]
+
+
 # ---------------------------------------------------------------------------
 # standbys' slot copies: who makes them depends on the Spock major
 # ---------------------------------------------------------------------------

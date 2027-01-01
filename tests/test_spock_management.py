@@ -3,7 +3,7 @@
 
 import pytest
 
-from aspects import pg_server_management, spock_management as sm
+from aspects import pg_server_management, repositories, spock_management as sm
 from aspects.cluster_model import Node
 
 from conftest import FakeExecutor, RecordingLogger
@@ -14,6 +14,20 @@ def no_real_psql(monkeypatch):
     """psql_file is exercised elsewhere; here it only has to not run."""
     monkeypatch.setattr(pg_server_management, "psql_file",
                         lambda *args, **kwargs: (0, ""))
+
+
+@pytest.fixture(autouse=True)
+def default_spock_remote(monkeypatch, tmp_path):
+    """Pin the Spock remote to the public default for these tests.
+
+    They assert on pgEdge/spock URLs, which repo_for() derives from
+    configuration/repository.json — a file a developer may have overridden to a
+    private mirror (pgEdge/spock-priv). Point the loader at an absent path so it
+    falls back to the built-in defaults, and the tests describe the URL *shape*
+    regardless of whoever's override is on disk.
+    """
+    monkeypatch.setattr(repositories, "REPOSITORY_FILE",
+                        tmp_path / "no-such-repository.json")
 
 
 def a_node(name="n3", spock_major=""):
@@ -67,8 +81,11 @@ def test_zodan_is_fetched_from_the_branch_when_there_is_no_checkout(deployed_pla
 
 def test_zodan_falls_back_to_the_bundled_copy_offline(deployed_plan):
     node = a_node(spock_major="60")
+    # Truly offline: neither the raw fetch nor an authenticated clone reaches
+    # GitHub, so the bundled copy is the last resort.
     executor = FakeExecutor({"rev-parse --abbrev-ref": (False, ""),
-                             "curl": (False, "")})
+                             "curl": (False, ""),
+                             "clone --depth 1": (False, "")})
     logger = RecordingLogger()
 
     remote, origin = sm.stage_zodan(executor, deployed_plan, node, "main",
@@ -98,6 +115,74 @@ def test_a_spock50_node_loads_zodan_from_v5_stable(deployed_plan):
     sm.load_zodan(executor, deployed_plan, node)
 
     assert executor.ran("/pgEdge/spock/v5_STABLE/samples/Z0DAN/zodan.sql")
+
+
+# ---------------------------------------------------------------------------
+# a package install takes zodan from the release tag of its installed version,
+# not the stale major branch (v5_STABLE still carries the 5.0.x script)
+# ---------------------------------------------------------------------------
+
+
+def test_tag_for_spock_version_takes_the_newest_matching_tag():
+    tags = (
+        "a\trefs/tags/v5.0.15\n"
+        "b\trefs/tags/v5.1.0-beta.1\n"
+        "c\trefs/tags/v5.1.0-beta.2\n"
+        "d\trefs/tags/v5.2.0\n"
+    )
+    executor = FakeExecutor({"ls-remote --tags": (True, tags)})
+    # Only pre-releases of 5.1.0 exist -> the latest pre-release wins.
+    assert sm._tag_for_spock_version(executor, "5.1.0") == "v5.1.0-beta.2"
+
+
+def test_tag_for_spock_version_prefers_the_final_release_over_pre_releases():
+    tags = (
+        "a\trefs/tags/v5.1.0-beta.1\n"
+        "b\trefs/tags/v5.1.0\n"
+    )
+    executor = FakeExecutor({"ls-remote --tags": (True, tags)})
+    assert sm._tag_for_spock_version(executor, "5.1.0") == "v5.1.0"
+
+
+def test_tag_for_spock_version_is_empty_when_git_cannot_be_read():
+    executor = FakeExecutor({"ls-remote --tags": (False, "")})
+    assert sm._tag_for_spock_version(executor, "5.1.0") == ""
+
+
+def test_a_package_node_loads_zodan_from_its_installed_release_tag(deployed_plan):
+    # The reported bug: a 5.1.0 RPM got v5_STABLE's (5.0.x) zodan, which refuses
+    # a 5.1.0 joiner that already carries lolor. It must resolve the 5.1.0 tag.
+    deployed_plan.spock_major = "50"
+    deployed_plan.deploy_mode = "packages"
+    node = a_node(spock_major="50")
+    executor = FakeExecutor({
+        "extversion": (True, "5.1.0"),
+        "ls-remote --tags": (True, "a\trefs/tags/v5.0.15\n"
+                                    "b\trefs/tags/v5.1.0-beta.1\n"),
+        "rev-parse": (False, ""),          # no source checkout on a package host
+        "curl": (False, ""),               # private mirror 403s the raw fetch
+    })
+
+    sm.load_zodan(executor, deployed_plan, node)
+
+    # The release tag was resolved and fetched through the host's git.
+    assert executor.ran("clone --depth 1 --branch v5.1.0-beta.1")
+    # ...and never fell through to the bundled 5.0.x script.
+    assert not executor.ran("zodan-511.sql")
+
+
+def test_a_source_build_keeps_its_exact_ref_and_does_not_resolve_a_tag(deployed_plan):
+    deployed_plan.spock_major = "50"
+    deployed_plan.deploy_mode = "source"
+    node = a_node(spock_major="50")
+    # A source build's checkout is authoritative; the ref it was built from is
+    # passed in and must be used verbatim — no ls-remote tag resolution.
+    executor = FakeExecutor({"rev-parse --abbrev-ref": (False, "")})
+
+    sm.load_zodan(executor, deployed_plan, node, branch="v5.0.5")
+
+    assert not executor.ran("ls-remote --tags")
+    assert executor.ran("v5.0.5/samples/Z0DAN/zodan.sql")
 
 
 def test_a_stale_pin_for_another_major_is_ignored(deployed_plan):
@@ -182,7 +267,8 @@ def test_the_bundled_copy_is_still_the_last_resort(deployed_plan):
     deployed_plan.spock_major = "50"
     deployed_plan.zodan_sql = "zodan-511.sql"
     node = a_node(spock_major="50")
-    executor = FakeExecutor({"rev-parse": (False, ""), "curl": (False, "")})
+    executor = FakeExecutor({"rev-parse": (False, ""), "curl": (False, ""),
+                             "clone --depth 1": (False, "")})
 
     _, origin = sm.stage_zodan(executor, deployed_plan, node, "v5_STABLE")
 

@@ -382,35 +382,62 @@ def add(cluster_name, host_name=None, node_name=None, source_node=None,
                 wanted_spock != str(plan.spock_major)
                 or (bool(spock_branch) and spock_branch != cluster_branch)
             )
+            # A prefix that already exists can carry a Spock of a different
+            # major than the one asked for — a leftover from an earlier build of
+            # a different branch into the same prefix. The branch/major request
+            # above matches the cluster, so it never flags this; the installed
+            # extension's own version does. Without it the stale binary is
+            # reused silently (a node labelled spock60 actually running 5.1.0).
+            # Only worth probing when the request matched the cluster: if Spock
+            # was already asked for, it is rebuilt regardless.
+            installed_spock = ""
+            spock_major_mismatch = False
+            if not spock_asked_for:
+                installed_spock = source_build.installed_spock_version(
+                    executor, node.bin_dir, node=node.name)
+                spock_major_mismatch = bool(installed_spock) and (
+                    source_build.spock_major_label(installed_spock)
+                    != wanted_spock)
+                if spock_major_mismatch:
+                    log.info(
+                        f"    {node.bin_dir} carries spock {installed_spock} "
+                        f"(spock{source_build.spock_major_label(installed_spock)}"
+                        f"), not the spock{wanted_spock} asked for — it will be "
+                        f"rebuilt from {wanted_branch}")
+            needs_spock = spock_asked_for or spock_major_mismatch
             sharers = [n.name for n in existing_nodes if n.bin_dir == node.bin_dir]
-            if spock_asked_for and sharers:
+            if needs_spock and sharers:
                 # Name the difference that triggered this, and the two ways
                 # out. "Use the cluster's spock50" reads as nonsense to someone
                 # who did choose spock50 and changed only the branch.
-                changed = (f"spock{wanted_spock}"
-                           if wanted_spock != str(plan.spock_major)
-                           else f"branch {wanted_branch}")
-                current = (f"spock{plan.spock_major}"
-                           if wanted_spock != str(plan.spock_major)
-                           else f"branch {cluster_branch}")
+                if spock_major_mismatch:
+                    changed = f"spock{wanted_spock}"
+                    current = (f"the installed spock"
+                               f"{source_build.spock_major_label(installed_spock)}")
+                elif wanted_spock != str(plan.spock_major):
+                    changed = f"spock{wanted_spock}"
+                    current = f"the cluster's spock{plan.spock_major}"
+                else:
+                    changed = f"branch {wanted_branch}"
+                    current = f"the cluster's branch {cluster_branch}"
                 log.step_end("failed", "Spock is shared with running nodes")
                 raise AddNodeError(
                     f"{', '.join(sharers)} run from {node.bin_dir}, and Spock "
                     f"lives inside that prefix: building {changed} there would "
                     f"replace the Spock those nodes are running, while they "
                     f"are running it.\n"
-                    f"  Either add {name} with the cluster's {current} — it "
+                    f"  Either add {name} with {current} — it "
                     f"then reuses what is already built — or give it a prefix "
                     f"of its own with a different PostgreSQL version "
                     f"(--pg-version), which is what makes a different Spock "
                     f"safe to build."
                 )
-            if spock_asked_for and plan.deploy_mode == "source":
+            if needs_spock and plan.deploy_mode == "source":
                 source_build.rebuild_spock(
                     executor, target_host, plan, wanted_major, wanted_branch,
                     run_logger=log,
                 )
-            elif spock_asked_for:
+            elif needs_spock:
                 package_management.install(
                     executor, target_host.family,
                     platform_detect.server_packages(
@@ -554,8 +581,14 @@ def add(cluster_name, host_name=None, node_name=None, source_node=None,
                 executor, target_host.family, selections, wanted_major,
                 node=node.name, run_logger=log,
             )
+            # Build against the new node's own prefix and major, not the
+            # cluster's: a node on a different PostgreSQL major (a pg18 node
+            # joining a pg16 cluster) needs these extensions in its own pg18,
+            # or the joining structure sync's CREATE EXTENSION has nothing to
+            # create and the join fails.
             pg_extensions.build_on_host(executor, plan, target_host, selections,
-                                        run_logger=log)
+                                        run_logger=log, bin_dir=node.bin_dir,
+                                        pg_major=wanted_major)
             log.step_end("passed",
                          ", ".join(pg_extensions.unparse([item])
                                    for item in selections))
@@ -724,7 +757,7 @@ def add(cluster_name, host_name=None, node_name=None, source_node=None,
         # Everything else is still created after the join, where the structure
         # sync has had its say.
         prejoin = pg_extensions.required_before_join(
-            source_executor, plan, source, selections=selections)
+            source_executor, plan, source, executor, node, selections=selections)
         if prejoin:
             names = ", ".join(item["name"] for item in prejoin)
             log.step_start("Create what the join requires",

@@ -22,8 +22,10 @@ from aspects import (
     patroni_management,
     pg_instance,
     platform_detect,
+    service_management,
     state,
 )
+from aspects import data_root as data_root_owner
 from aspects.logging_setup import RunLogger, new_run_id
 from aspects.ssh_executor import build_executor
 from deployment import topology
@@ -38,7 +40,39 @@ CONFIG_PATHS = (
     "/etc/profile.d/pgcluster.sh",
     "/etc/profile.d/pgedge-source.sh",
     "/tmp/pgcluster",
+    data_root_owner.TMPFILES_RULE,
 )
+
+
+class CleanupIncomplete(RuntimeError):
+    """The host could not be confirmed clean, so it is not treated as cleaned.
+
+    Every removal goes through try_run, which swallows a lost reply: a `rm -rf`
+    whose SSH channel drops mid-command may never have run. Before a host is
+    called clean — and its saved state, the only record it still holds data, is
+    deleted — the data root and configs are checked to be gone. This is raised
+    when they are not, or when the check itself could not complete.
+    """
+
+
+def _remaining_paths(executor, data_root, node, timeout):
+    """Which load-bearing paths cleanup removes are still present on the host.
+
+    Returns a list of the paths that remain (empty when the host is clean), or
+    None when the check could not run — a dropped reply leaves the state
+    unknown, which is not the same as clean.
+    """
+    paths = [data_root, *CONFIG_PATHS]
+    quoted = " ".join(shlex.quote(p) for p in paths)
+    ok, output = executor.try_run(
+        f'for p in {quoted}; do [ -e "$p" ] && echo "$p"; done; '
+        f'echo __checked__',
+        node=node, timeout=timeout,
+    )
+    if not ok or "__checked__" not in output:
+        return None
+    return [line.strip() for line in output.splitlines()
+            if line.strip() and line.strip() != "__checked__"]
 
 
 def _executors(plan, run_logger):
@@ -120,11 +154,15 @@ def wipe_hosts(hosts, data_root=None, db_user="postgres", purge_packages=False,
                 executor.try_run(f"systemctl disable --now {unit} 2>/dev/null || true",
                                  node=host.name)
                 executor.try_run(f"rm -f /etc/systemd/system/{unit}", node=host.name)
-            executor.try_run("pkill -f '/etc/patroni/' 2>/dev/null || true", node=host.name)
+            executor.try_run(
+                f"pkill -f {service_management.process_pattern('/etc/patroni/')} "
+                f"2>/dev/null || true", node=host.name)
 
             # --- PostgreSQL left behind by a half-bootstrapped node -------
             executor.try_run(
-                f"pkill -f 'postgres -D {data_root}' 2>/dev/null || true", node=host.name
+                f"pkill -f "
+                f"{service_management.process_pattern('postgres -D ' + data_root)} "
+                f"2>/dev/null || true", node=host.name
             )
 
             # --- etcd -----------------------------------------------------
@@ -163,6 +201,21 @@ def wipe_hosts(hosts, data_root=None, db_user="postgres", purge_packages=False,
                         "rm -f /etc/apt/sources.list.d/pgedge.sources && apt-get update",
                         node=host.name,
                     )
+
+            # The removals above cannot be trusted on their exit code: try_run
+            # swallows a lost reply. Confirm the host is actually clean before
+            # calling it so — otherwise its saved state (the record it still
+            # holds data) must not be deleted.
+            remaining = _remaining_paths(executor, data_root, host.name,
+                                         PROBE_TIMEOUT)
+            if remaining is None:
+                raise CleanupIncomplete(
+                    "could not confirm the host is clean — the check's reply "
+                    "was lost; its data may remain, so state is kept")
+            if remaining:
+                raise CleanupIncomplete(
+                    "still present after cleanup (a removal's reply was likely "
+                    "lost mid-command): " + ", ".join(remaining))
 
             log.step_end("passed", f"{len(units)} patroni unit(s), data and configs removed")
             cleaned.append(host.name)
