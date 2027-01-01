@@ -97,6 +97,26 @@ REQUIRED_GUCS = {
 }
 
 
+# PostgreSQL's message-level enum treats "debug" as an alias for "debug2":
+# the same level, two labels. Spock's conflict_log_level is that enum, and
+# which label SHOW echoes varies by Spock build — newer ones report "debug"
+# where the plan asked for "debug2". These are equal, so a plain string
+# compare must not flag them. Each frozenset is one set of interchangeable
+# values (lowercased).
+_GUC_ALIASES = (
+    frozenset({"debug", "debug2"}),
+)
+
+
+def _gucs_equal(actual, expected):
+    """True if a server's GUC value matches what was wanted, treating known
+    log-level aliases (debug == debug2) as the same value."""
+    actual, expected = actual.lower(), expected.lower()
+    if actual == expected:
+        return True
+    return any(actual in group and expected in group for group in _GUC_ALIASES)
+
+
 def verify_gucs(executor, plan, node, wanted=None):
     """What a node runs versus what it should. Returns [(guc, actual, wanted)]
     for every setting that differs; empty means every one is in effect."""
@@ -106,7 +126,7 @@ def verify_gucs(executor, plan, node, wanted=None):
         actual = pg_server_management.scalar(
             executor, node.bin_dir, node.pg_port, plan.db_user,
             f"SHOW {guc};", dbname=plan.db_name, node=node.name, default="")
-        if (actual or "").strip().lower() != str(expected).lower():
+        if not _gucs_equal((actual or "").strip(), str(expected)):
             mismatched.append((guc, (actual or "").strip() or "(unset)",
                                str(expected)))
     return mismatched
