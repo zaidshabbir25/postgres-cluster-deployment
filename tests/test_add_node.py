@@ -263,6 +263,104 @@ def test_the_same_branch_is_not_a_change(monkeypatch):
         assert changing is expected, branch
 
 
+def _add_onto_existing_prefix(monkeypatch, *, existing_spock, existing_bin,
+                              new_bin, wanted_spock="60", spock_branch=""):
+    """Drive add() as far as the Spock-reuse decision, with a host that already
+    has PostgreSQL installed. Returns (result, rebuilt) where `rebuilt` records
+    every source_build.rebuild_spock call. The flow is stopped right after the
+    decision by making the next step raise, so neither test mocks the join."""
+    from aspects import (platform_detect, pg_server_management, source_build,
+                         pg_extensions, state)
+    from deployment import topology
+    from conftest import FakeExecutor
+
+    plan = plan_with(("n1", "n2"), spock_major="60", deploy_mode="source")
+    plan.source_build = {"spock_branch": "main", "pg_version": "16.16"}
+    for n in plan.nodes:
+        n.bin_dir = existing_bin
+
+    executor = FakeExecutor(replies={
+        "pg_config --sharedir": (True, "/opt/pgedge/pg17/share\n"),
+        "default_version": (True, f"default_version = '{existing_spock}'\n"),
+    })
+
+    monkeypatch.setattr(state, "load", lambda name, db_password=None: (plan, {}))
+    monkeypatch.setattr(state, "resolve_password", lambda *a, **k: "postgres")
+    monkeypatch.setattr(state, "save", lambda *a, **k: None)
+    monkeypatch.setattr(platform_detect, "detect",
+                        lambda e: {"family": "rhel", "pretty": "Rocky",
+                                   "arch": "x86_64"})
+    monkeypatch.setattr(platform_detect, "advertise_for", lambda e, a: a)
+    monkeypatch.setattr(topology, "apply_platform", lambda *a, **k: new_bin)
+    monkeypatch.setattr(pg_server_management, "server_version",
+                        lambda *a, **k: "17.12")
+    monkeypatch.setattr(add_node, "bin_dir_for", lambda *a, **k: new_bin)
+    monkeypatch.setattr(add_node, "_executor_for", lambda *a, **k: executor)
+
+    rebuilt = []
+    monkeypatch.setattr(source_build, "rebuild_spock",
+                        lambda *a, **k: rebuilt.append((a, k)) or {})
+    # Stop the flow right after the reuse/rebuild decision — before the join —
+    # so the test asserts only on that decision.
+    monkeypatch.setattr(pg_extensions, "preload_libraries",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            add_node.AddNodeError("stop after step 1")))
+
+    result = add_node.add("pgedge", node_name="n3", spock_major=wanted_spock,
+                          spock_branch=spock_branch)
+    return result, rebuilt
+
+
+def test_a_stale_prefix_of_the_wrong_spock_major_is_rebuilt(monkeypatch):
+    """The host already has PostgreSQL 17 with spock 5.1.0 built in from an
+    earlier experiment, while the cluster is spock60 on main. "spock60 from
+    main" matches the cluster, so the branch/major comparison alone would reuse
+    the stale 5.1.0 binary. The installed version must catch it and rebuild."""
+    result, rebuilt = _add_onto_existing_prefix(
+        monkeypatch, existing_spock="5.1.0",
+        existing_bin="/opt/pgedge/pg16/bin",   # n1,n2 — a different prefix
+        new_bin="/opt/pgedge/pg17/bin",        # n3 — its own, no sharers
+    )
+
+    assert result["outcome"] == "failed"              # our sentinel stop
+    assert "stop after step 1" in result["failure"]
+    assert len(rebuilt) == 1, "spock should have been rebuilt, not reused"
+    # Rebuilt from the cluster's branch, for the new node's major.
+    args = rebuilt[0][0]
+    assert "main" in args and "17" in args
+
+
+def test_a_prefix_already_on_the_right_spock_major_is_reused(monkeypatch):
+    """When the prefix already carries the spock60 that was asked for, nothing
+    is rebuilt — the existing binary is reused, as before."""
+    result, rebuilt = _add_onto_existing_prefix(
+        monkeypatch, existing_spock="6.0.0",
+        existing_bin="/opt/pgedge/pg16/bin",
+        new_bin="/opt/pgedge/pg17/bin",
+    )
+
+    assert result["outcome"] == "failed"              # same sentinel stop
+    assert "stop after step 1" in result["failure"]
+    assert rebuilt == [], "a matching spock major must not trigger a rebuild"
+
+
+def test_a_stale_spock_major_on_a_shared_prefix_is_refused(monkeypatch):
+    """If the wrong-major prefix is shared with running nodes, rebuilding would
+    replace the Spock under them — refuse, and name the installed version."""
+    result, rebuilt = _add_onto_existing_prefix(
+        monkeypatch, existing_spock="5.1.0",
+        existing_bin="/opt/pgedge/pg17/bin",   # n1,n2 share n3's prefix
+        new_bin="/opt/pgedge/pg17/bin",
+    )
+
+    assert result["outcome"] == "failed"
+    assert rebuilt == [], "a shared prefix must not be rebuilt under running nodes"
+    failure = result["failure"]
+    assert "the installed spock50" in failure
+    assert "building spock60" in failure
+    assert "--pg-version" in failure
+
+
 def test_a_failed_add_never_raises(monkeypatch):
     """Callers get a result dict; the CLI turns it into an exit code."""
     result = run_add(plan_with(), monkeypatch, node_name="n3", pg_version="1.0")

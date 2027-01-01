@@ -293,6 +293,52 @@ def test_building_on_a_source_cluster_does_not_reinstall_the_toolchain():
     assert not any("devel" in c for c in executor.commands)
 
 
+def test_build_on_host_targets_an_overridden_prefix_for_a_different_major():
+    """A node added on a different PostgreSQL major builds its extensions into
+    its own prefix, not the cluster's. Otherwise its database has none of them
+    and the joining structure sync's CREATE EXTENSION postgis fails."""
+    plan = plan_with(deploy_mode="source")            # cluster host is pg17
+    executor = FakeExecutor(replies={
+        "pg_config --sharedir": (True, "/opt/pgedge/pg18/share"),
+    })
+    selections = pg_extensions.parse("pgedge-lolor:source")
+
+    pg_extensions.build_on_host(executor, plan, plan.hosts[0], selections,
+                                bin_dir="/opt/pgedge/pg18/bin", pg_major="18")
+
+    built = "\n".join(executor.commands)
+    assert "/opt/pgedge/pg18/bin" in built            # compiled against pg18
+    assert "/usr/pgsql-17/bin" not in built           # not the cluster's pg17
+
+
+def test_build_on_host_installs_devel_headers_for_the_overridden_major():
+    """On a packaged cluster the override also picks the new node's -devel
+    headers, not the cluster major's."""
+    plan = plan_with(deploy_mode="packages")          # cluster is pg17
+    executor = FakeExecutor(replies={
+        "pg_config --sharedir": (True, "/opt/pgedge/pg18/share")})
+    selections = pg_extensions.parse("pgedge-lolor:source")
+
+    pg_extensions.build_on_host(executor, plan, plan.hosts[0], selections,
+                                bin_dir="/opt/pgedge/pg18/bin", pg_major="18")
+
+    assert any("pgedge-postgresql18-devel" in c for c in executor.commands)
+    assert not any("pgedge-postgresql17-devel" in c for c in executor.commands)
+
+
+def test_build_on_host_defaults_to_the_hosts_prefix():
+    """With no override, it still builds against the host's own bin_dir — the
+    cluster-major path every ordinary deploy relies on."""
+    plan = plan_with(deploy_mode="source")
+    executor = FakeExecutor(replies={
+        "pg_config --sharedir": (True, "/usr/share/pg")})
+    selections = pg_extensions.parse("pgedge-lolor:source")
+
+    pg_extensions.build_on_host(executor, plan, plan.hosts[0], selections)
+
+    assert any("/usr/pgsql-17/bin" in c for c in executor.commands)
+
+
 def test_nothing_is_built_when_every_entry_is_a_package():
     plan = plan_with()
     executor = FakeExecutor()

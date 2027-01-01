@@ -923,9 +923,21 @@ def _build_deps_for(spec, family):
     return ()
 
 
-def build_on_host(executor, plan, host, selections, run_logger=None):
-    """Build every source-mode extension on one host. Returns details."""
+def build_on_host(executor, plan, host, selections, run_logger=None,
+                  bin_dir=None, pg_major=None):
+    """Build every source-mode extension on one host. Returns details.
+
+    Extensions compile against a specific PostgreSQL prefix. `host.bin_dir` is
+    the cluster's major, which is right for every node in a normal deploy — but
+    a node added on a *different* major (a pg18 node joining a pg16 cluster)
+    must have its extensions built against its own prefix, or its database has
+    none of them and the joining structure sync's CREATE EXTENSION fails.
+    `bin_dir`/`pg_major` override the host's for exactly that case.
+    """
     from aspects import source_build
+
+    target_bin = bin_dir or host.bin_dir
+    target_major = pg_major or plan.pg_major
 
     wanted = [item for item in selections if item["mode"] == MODE_SOURCE]
     if not wanted:
@@ -941,7 +953,7 @@ def build_on_host(executor, plan, host, selections, run_logger=None):
     if needs_pg_headers and plan.deploy_mode != MODE_SOURCE:
         source_build.install_build_dependencies(executor, host.family,
                                                 node=host.name)
-        devel = platform_detect.devel_packages(host.family, plan.pg_major)
+        devel = platform_detect.devel_packages(host.family, target_major)
         package_management.install(executor, host.family, devel,
                                    node=host.name, allow_missing=True)
     elif not needs_pg_headers:
@@ -986,7 +998,7 @@ def build_on_host(executor, plan, host, selections, run_logger=None):
                                  node=host.name)
         if run_logger:
             run_logger.info(f"    {host.name}: building {spec.name}@{ref}")
-        details[spec.name] = build(executor, spec, ref, host.bin_dir,
+        details[spec.name] = build(executor, spec, ref, target_bin,
                                    node=host.name, jobs=jobs, arch=arch)
         if run_logger:
             run_logger.info(

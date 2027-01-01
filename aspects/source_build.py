@@ -690,6 +690,36 @@ def build_major(executor, host, plan, pg_version, spock_branch=None,
     return details
 
 
+def installed_spock_version(executor, bin_dir, node=None):
+    """The Spock version already installed in a prefix, from its control file.
+
+    Read *before* the node's server runs, so pg_extension is not available: the
+    `default_version` in `<sharedir>/extension/spock.control` is the same value
+    the server would load, and it reflects the `#define SPOCK_VERSION` compiled
+    into whatever source last built this prefix. Returns "" when Spock is not
+    installed there (no control file) or the prefix has no pg_config.
+    """
+    ok, sharedir = executor.try_run(
+        f"{shlex.quote(bin_dir)}/pg_config --sharedir", node=node)
+    if not ok or not sharedir.strip():
+        return ""
+    control = f"{sharedir.strip()}/extension/spock.control"
+    ok, out = executor.try_run(
+        f"grep -E '^[[:space:]]*default_version' {shlex.quote(control)} "
+        f"2>/dev/null", node=node)
+    if not ok or not out:
+        return ""
+    match = re.search(r"default_version\s*=\s*'([^']+)'", out)
+    return match.group(1) if match else ""
+
+
+def spock_major_label(version):
+    """The spockNN major label for an x.y.z version: '5.1.0' -> '50', '6.0.0'
+    -> '60'. Empty for an unparseable or empty version."""
+    match = re.match(r"\s*(\d+)", version or "")
+    return f"{match.group(1)}0" if match else ""
+
+
 def rebuild_spock(executor, host, plan, pg_major, spock_branch,
                   run_logger=None):
     """Build Spock from a branch against a PostgreSQL that is already there.
